@@ -31,6 +31,7 @@ class PeerCache:
         self._peers: dict[tuple[str, int], PeerRecord] = {}
         self._usernames: dict[str, tuple[str, int]] = {}
         self._db_path = Path(db_path) if db_path is not None else None
+        self._conn: sqlite3.Connection | None = None
         if self._db_path is not None:
             self._init_db()
             self._load_all()
@@ -38,32 +39,46 @@ class PeerCache:
     def _init_db(self) -> None:
         assert self._db_path is not None
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self._db_path) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS mtproto_peers (
-                    peer_type TEXT NOT NULL,
-                    peer_id INTEGER NOT NULL,
-                    access_hash INTEGER NOT NULL,
-                    username TEXT,
-                    PRIMARY KEY (peer_type, peer_id)
-                )
-                """
+        self._conn = sqlite3.connect(self._db_path)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mtproto_peers (
+                peer_type TEXT NOT NULL,
+                peer_id INTEGER NOT NULL,
+                access_hash INTEGER NOT NULL,
+                username TEXT,
+                PRIMARY KEY (peer_type, peer_id)
             )
-            conn.commit()
+            """
+        )
+        self._conn.commit()
         secure_file(self._db_path)
 
     def _load_all(self) -> None:
-        assert self._db_path is not None
-        with sqlite3.connect(self._db_path) as conn:
-            rows = conn.execute(
-                "SELECT peer_type, peer_id, access_hash, username FROM mtproto_peers"
-            ).fetchall()
+        assert self._conn is not None
+        rows = self._conn.execute(
+            "SELECT peer_type, peer_id, access_hash, username FROM mtproto_peers"
+        ).fetchall()
         for ptype, pid, ahash, uname in rows:
             rec = PeerRecord(str(ptype), int(pid), int(ahash), str(uname) if uname else None)
             self._peers[(rec.peer_type, rec.peer_id)] = rec
             if rec.username:
                 self._usernames[rec.username.lower()] = (rec.peer_type, rec.peer_id)
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def __del__(self) -> None:
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def put(
         self,
@@ -85,19 +100,18 @@ class PeerCache:
         if clean_user:
             self._usernames[clean_user.lower()] = (norm_type, rec.peer_id)
 
-        if self._db_path is not None and not unchanged:
-            with sqlite3.connect(self._db_path) as conn:
-                conn.execute(
-                    """
-                    INSERT INTO mtproto_peers (peer_type, peer_id, access_hash, username)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(peer_type, peer_id) DO UPDATE SET
-                        access_hash = excluded.access_hash,
-                        username = COALESCE(excluded.username, mtproto_peers.username)
-                    """,
-                    (rec.peer_type, rec.peer_id, rec.access_hash, rec.username),
-                )
-                conn.commit()
+        if self._conn is not None and not unchanged:
+            self._conn.execute(
+                """
+                INSERT INTO mtproto_peers (peer_type, peer_id, access_hash, username)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(peer_type, peer_id) DO UPDATE SET
+                    access_hash = excluded.access_hash,
+                    username = COALESCE(excluded.username, mtproto_peers.username)
+                """,
+                (rec.peer_type, rec.peer_id, rec.access_hash, rec.username),
+            )
+            self._conn.commit()
         return rec
 
     def get(self, peer_type: str, peer_id: int) -> PeerRecord | None:

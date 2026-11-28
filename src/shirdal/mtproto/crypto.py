@@ -21,9 +21,13 @@ except ImportError:
 from shirdal.mtproto.tl_codec import TLWriter
 
 
+def _use_shircrypt() -> bool:
+    return _shircrypt is not None and (_shircrypt.BACKEND == "rust" or Cipher is None)
+
+
 def crypto_backend() -> str:
     """Return a human-readable name of the active AES-IGE backend."""
-    if _shircrypt is not None and (_shircrypt.BACKEND == "rust" or Cipher is None):
+    if _use_shircrypt():
         return f"shircrypt-rust (v{getattr(_shircrypt, '__version__', '?')})"
     return "cryptography (python fallback)"
 
@@ -38,7 +42,7 @@ def _xor16(a: bytes, b: bytes) -> bytes:
 
 def aes_ige_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
     """Encrypt data using AES-256-IGE (Infinite Garble Extension)."""
-    if _shircrypt is not None and (_shircrypt.BACKEND == "rust" or Cipher is None):
+    if _use_shircrypt():
         try:
             return _shircrypt.ige256_encrypt(data, key, iv)
         except ValueError as exc:
@@ -70,7 +74,7 @@ def aes_ige_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
 
 def aes_ige_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
     """Decrypt data using AES-256-IGE (Infinite Garble Extension)."""
-    if _shircrypt is not None and (_shircrypt.BACKEND == "rust" or Cipher is None):
+    if _use_shircrypt():
         try:
             return _shircrypt.ige256_decrypt(data, key, iv)
         except ValueError as exc:
@@ -102,7 +106,7 @@ def aes_ige_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
 
 def compute_msg_key(auth_key: bytes, padded_plaintext: bytes, *, from_client: bool = True) -> bytes:
     """Compute 16-byte MTProto 2.0 msg_key."""
-    if _shircrypt is not None and (_shircrypt.BACKEND == "rust" or Cipher is None):
+    if _use_shircrypt():
         try:
             return _shircrypt.compute_msg_key(auth_key, padded_plaintext, from_client=from_client)
         except ValueError as exc:
@@ -116,7 +120,7 @@ def compute_msg_key(auth_key: bytes, padded_plaintext: bytes, *, from_client: bo
 
 def kdf_mtproto2(auth_key: bytes, msg_key: bytes, *, from_client: bool = True) -> tuple[bytes, bytes]:
     """Derive 32-byte aes_key and 32-byte aes_iv using MTProto 2.0 KDF."""
-    if _shircrypt is not None and (_shircrypt.BACKEND == "rust" or Cipher is None):
+    if _use_shircrypt():
         try:
             return _shircrypt.mtproto2_kdf(auth_key, msg_key, from_client=from_client)
         except ValueError as exc:
@@ -136,27 +140,37 @@ def kdf_mtproto2(auth_key: bytes, msg_key: bytes, *, from_client: bool = True) -
 class AuthKey:
     """2048-bit MTProto 2.0 authorization key with packet encryption/decryption."""
 
-    __slots__ = ("key", "key_id_bytes", "key_id", "aux_hash")
+    __slots__ = ("key", "key_id_bytes", "key_id", "aux_hash", "_native", "_native_mod")
 
     def __init__(self, key: bytes) -> None:
         if len(key) != 256:
             raise MTProtoCryptoError(f"AuthKey requires 256 bytes, got {len(key)}")
         self.key = key
-        sha1 = hashlib.sha1(key).digest()
-        self.aux_hash = sha1[:8]
-        self.key_id_bytes = sha1[12:20]
-        self.key_id = struct.unpack("<Q", self.key_id_bytes)[0]
+        self._native = None
+        self._native_mod = None
+        if _use_shircrypt() and hasattr(_shircrypt, "NativeAuthKey"):
+            self._native = _shircrypt.NativeAuthKey(key)
+            self._native_mod = _shircrypt
+            self.aux_hash = self._native.aux_hash
+            self.key_id_bytes = self._native.key_id_bytes
+            self.key_id = self._native.key_id
+        else:
+            sha1 = hashlib.sha1(key).digest()
+            self.aux_hash = sha1[:8]
+            self.key_id_bytes = sha1[12:20]
+            self.key_id = struct.unpack("<Q", self.key_id_bytes)[0]
 
     def encrypt_packet(self, inner_payload: bytes, *, from_client: bool = True) -> bytes:
         """Encrypt (salt + session_id + msg_id + seq_no + msg_len + msg) into MTProto 2.0 wire packet."""
+        if self._native is not None and _shircrypt is self._native_mod:
+            try:
+                return self._native.seal_packet(inner_payload, from_client=from_client)
+            except ValueError as exc:
+                raise MTProtoCryptoError(str(exc)) from exc
         # Minimum 12 bytes of random padding; total must be divisible by 16
         pad_len = (16 - ((len(inner_payload) + 12) % 16)) % 16 + 12
         padded = inner_payload + os.urandom(pad_len)
-        if (
-            _shircrypt is not None
-            and (_shircrypt.BACKEND == "rust" or Cipher is None)
-            and hasattr(_shircrypt, "mtproto2_encrypt_packet")
-        ):
+        if _use_shircrypt() and hasattr(_shircrypt, "mtproto2_encrypt_packet"):
             try:
                 msg_key, encrypted = _shircrypt.mtproto2_encrypt_packet(
                     self.key, padded, from_client=from_client
@@ -171,6 +185,11 @@ class AuthKey:
 
     def decrypt_packet(self, packet: bytes, *, from_client: bool = False) -> bytes:
         """Decrypt and authenticate an MTProto 2.0 wire packet, returning the padded inner payload."""
+        if self._native is not None and _shircrypt is self._native_mod:
+            try:
+                return self._native.open_packet(packet, from_client=from_client)
+            except ValueError as exc:
+                raise MTProtoCryptoError(str(exc)) from exc
         if len(packet) < 24 + 16:
             raise MTProtoCryptoError("MTProto packet too short")
         pkt_key_id = packet[:8]
@@ -180,11 +199,7 @@ class AuthKey:
         ciphertext = packet[24:]
         if len(ciphertext) % 16 != 0:
             raise MTProtoCryptoError("Ciphertext length is not a multiple of 16")
-        if (
-            _shircrypt is not None
-            and (_shircrypt.BACKEND == "rust" or Cipher is None)
-            and hasattr(_shircrypt, "mtproto2_decrypt_packet")
-        ):
+        if _use_shircrypt() and hasattr(_shircrypt, "mtproto2_decrypt_packet"):
             try:
                 return _shircrypt.mtproto2_decrypt_packet(
                     self.key, msg_key, ciphertext, from_client=from_client
@@ -224,6 +239,11 @@ def rsa_encrypt_raw(data: bytes, n: int, e: int) -> bytes:
 
 def factorize_pq(pq: int) -> tuple[int, int]:
     """Factorize a 64-bit semiprime pq into (p, q) with p <= q using Pollard's rho."""
+    if _use_shircrypt() and hasattr(_shircrypt, "factorize_pq") and 1 < pq < (1 << 64):
+        try:
+            return _shircrypt.factorize_pq(pq)
+        except ValueError as exc:
+            raise MTProtoCryptoError(str(exc)) from exc
     if pq <= 1:
         raise MTProtoCryptoError(f"Invalid pq: {pq}")
     if pq % 2 == 0:

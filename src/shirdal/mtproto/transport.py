@@ -72,9 +72,10 @@ class TCPAbridgedTransport:
 
         async with self._send_lock:
             if not self._header_sent:
-                self._writer.write(self.HEADER_BYTE)
+                self._writer.writelines((self.HEADER_BYTE, frame_header, payload))
                 self._header_sent = True
-            self._writer.write(frame_header + payload)
+            else:
+                self._writer.writelines((frame_header, payload))
             await self._writer.drain()
 
     async def recv(self) -> bytes:

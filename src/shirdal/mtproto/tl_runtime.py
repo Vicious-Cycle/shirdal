@@ -12,6 +12,7 @@ so callers never touch bit masks.
 
 from __future__ import annotations
 
+import marshal
 import os
 import re
 import struct
@@ -32,6 +33,7 @@ from shirdal.mtproto.tl_codec import (
 )
 
 SCHEMA_PATH = Path(__file__).with_name("data") / "api.tl"
+SCHEMA_CACHE_PATH = SCHEMA_PATH.with_name("api.tl.marshal")
 
 _LINE_RE = re.compile(r"^([a-zA-Z0-9_.]+)#([0-9a-fA-F]+)\s*(.*?)=\s*([^;]+);\s*$")
 _FLAG_RE = re.compile(r"^([a-zA-Z0-9_]+)\.(\d+)\?(.+)$")
@@ -114,6 +116,39 @@ class Schema:
                 self.ctors[name] = comb
                 self.ctors_by_type.setdefault(result, []).append(comb)
             self.by_id.setdefault(cid, comb)
+
+    @classmethod
+    def from_compiled(cls, records: list[tuple[str, int, list[tuple[str, str, str | None, int]], str, bool]], layer: int) -> Schema:
+        self = cls.__new__(cls)
+        self.by_id = {}
+        self.ctors = {}
+        self.funcs = {}
+        self.ctors_by_type = {}
+        self.layer = layer
+        for name, cid, raw_params, result, is_func in records:
+            params = tuple(Param(pn, pt, ff, fb) for pn, pt, ff, fb in raw_params)
+            comb = Combinator(name, cid, params, result, is_func)
+            if is_func:
+                self.funcs[name] = comb
+            else:
+                self.ctors[name] = comb
+                self.ctors_by_type.setdefault(result, []).append(comb)
+            self.by_id.setdefault(cid, comb)
+        return self
+
+    def to_compiled(self) -> tuple[int, list[tuple[str, int, list[tuple[str, str, str | None, int]], str, bool]]]:
+        seen: list[Combinator] = list(self.funcs.values()) + list(self.ctors.values())
+        records = [
+            (
+                c.name,
+                c.id,
+                [(p.name, p.type, p.flag_field, p.flag_bit) for p in c.params],
+                c.result,
+                c.is_function,
+            )
+            for c in seen
+        ]
+        return self.layer, records
 
     # ------------------------------------------------------------------ write
     def serialize(self, name: str, params: dict[str, Any] | None = None) -> bytes:
@@ -307,7 +342,21 @@ def random_long() -> int:
 
 @lru_cache(maxsize=1)
 def get_schema() -> Schema:
-    return Schema(SCHEMA_PATH.read_text(encoding="utf-8"))
+    tl_size = SCHEMA_PATH.stat().st_size
+    if SCHEMA_CACHE_PATH.exists():
+        try:
+            cached_size, layer, records = marshal.loads(SCHEMA_CACHE_PATH.read_bytes())
+            if cached_size == tl_size:
+                return Schema.from_compiled(records, layer)
+        except Exception:
+            pass
+    schema = Schema(SCHEMA_PATH.read_text(encoding="utf-8"))
+    try:
+        layer, records = schema.to_compiled()
+        SCHEMA_CACHE_PATH.write_bytes(marshal.dumps((tl_size, layer, records), 4))
+    except OSError:
+        pass
+    return schema
 
 
 def serialize(name: str, **params: Any) -> bytes:

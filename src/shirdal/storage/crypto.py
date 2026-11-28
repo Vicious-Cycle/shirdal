@@ -7,11 +7,18 @@ import json
 import secrets
 from typing import Any
 
+try:
+    import shircrypt as _shircrypt
+except ImportError:
+    _shircrypt = None
+
 from shirdal.engine.fsm import FSMKey, FSMStorage
+
+_CTR_MAGIC = b"SC1"
 
 
 class SecretBox:
-    """Authenticated symmetric encryption (Encrypt-then-MAC) with zero hard deps."""
+    """Authenticated symmetric encryption (Encrypt-then-MAC) accelerated via shircrypt CTR-256."""
 
     def __init__(self, secret: bytes | str) -> None:
         raw = secret.encode("utf-8") if isinstance(secret, str) else secret
@@ -32,6 +39,10 @@ class SecretBox:
 
     def encrypt(self, plaintext: bytes) -> str:
         nonce = secrets.token_bytes(16)
+        if _shircrypt is not None:
+            ct = _shircrypt.ctr256_crypt(plaintext, self._enc_key, nonce)
+            mac = hmac.new(self._mac_key, _CTR_MAGIC + nonce + ct, hashlib.sha256).digest()
+            return base64.urlsafe_b64encode(_CTR_MAGIC + nonce + mac + ct).decode("ascii")
         stream = self._keystream(nonce, len(plaintext))
         ct = bytes(a ^ b for a, b in zip(plaintext, stream))
         mac = hmac.new(self._mac_key, nonce + ct, hashlib.sha256).digest()
@@ -42,6 +53,12 @@ class SecretBox:
             raw = base64.urlsafe_b64decode(token.encode("ascii"))
         except Exception as exc:
             raise ValueError("Invalid encrypted token") from exc
+        if raw.startswith(_CTR_MAGIC) and len(raw) >= 51 and _shircrypt is not None:
+            nonce, mac, ct = raw[3:19], raw[19:51], raw[51:]
+            expected = hmac.new(self._mac_key, _CTR_MAGIC + nonce + ct, hashlib.sha256).digest()
+            if not hmac.compare_digest(mac, expected):
+                raise ValueError("Authentication failed: tampered or wrong key")
+            return _shircrypt.ctr256_crypt(ct, self._enc_key, nonce)
         if len(raw) < 48:
             raise ValueError("Truncated encrypted token")
         nonce, mac, ct = raw[:16], raw[16:48], raw[48:]
