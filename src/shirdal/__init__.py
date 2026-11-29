@@ -185,10 +185,39 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EncryptedStorage": ("shirdal.storage", "EncryptedStorage"),
     "SecretBox": ("shirdal.storage", "SecretBox"),
     "CachedChat": ("shirdal.storage", "CachedChat"),
+    # Modern DX, Reactive UI, Durable Workflows, AI-Native, Policies, Studio & MTProto
+    "Depends": ("shirdal.engine.di", "Depends"),
+    "Btn": ("shirdal.engine.ui", "Btn"),
+    "LinkBtn": ("shirdal.engine.ui", "LinkBtn"),
+    "Row": ("shirdal.engine.ui", "Row"),
+    "Screen": ("shirdal.engine.ui", "Screen"),
+    "Paginator": ("shirdal.engine.ui", "Paginator"),
+    "LiveView": ("shirdal.engine.ui", "LiveView"),
+    "LiveViewManager": ("shirdal.engine.ui", "LiveViewManager"),
+    "WorkflowRun": ("shirdal.engine.workflow", "WorkflowRun"),
+    "WorkflowContext": ("shirdal.engine.workflow", "WorkflowContext"),
+    "WorkflowEngine": ("shirdal.engine.workflow", "WorkflowEngine"),
+    "MemoryWorkflowStore": ("shirdal.engine.workflow", "MemoryWorkflowStore"),
+    "SQLiteWorkflowStore": ("shirdal.engine.workflow", "SQLiteWorkflowStore"),
+    "RedisWorkflowStore": ("shirdal.engine.workflow", "RedisWorkflowStore"),
+    "AdaptiveStreamRenderer": ("shirdal.engine.ai", "AdaptiveStreamRenderer"),
+    "ToolRegistry": ("shirdal.engine.ai", "ToolRegistry"),
+    "ToolDef": ("shirdal.engine.ai", "ToolDef"),
+    "ToolCall": ("shirdal.engine.ai", "ToolCall"),
+    "AgentResponse": ("shirdal.engine.ai", "AgentResponse"),
+    "AgentRunner": ("shirdal.engine.ai", "AgentRunner"),
+    "ConversationMemory": ("shirdal.engine.ai", "ConversationMemory"),
+    "Translator": ("shirdal.engine.policies", "Translator"),
+    "policy": ("shirdal.engine.policies", "policy"),
+    "rate_limit": ("shirdal.engine.policies", "rate_limit"),
+    "require_role": ("shirdal.engine.policies", "require_role"),
+    "ShirdalStudio": ("shirdal.studio", "ShirdalStudio"),
+    "Priority": ("shirdal.mtproto.sender", "Priority"),
+    "AdaptiveRateLimiter": ("shirdal.mtproto.sender", "AdaptiveRateLimiter"),
 }
 
 __all__ = list(_LAZY_EXPORTS)
-__version__ = "1.0.26"
+__version__ = "1.1.0"
 
 
 def __getattr__(name: str) -> Any:

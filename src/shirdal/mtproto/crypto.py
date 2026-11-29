@@ -29,6 +29,8 @@ def crypto_backend() -> str:
     """Return a human-readable name of the active AES-IGE backend."""
     if _use_shircrypt():
         return f"shircrypt-rust (v{getattr(_shircrypt, '__version__', '?')})"
+    if Cipher is None:
+        return "none (install shirdal[crypto] or shirdal[fast])"
     return "cryptography (python fallback)"
 
 
@@ -54,6 +56,11 @@ def aes_ige_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
     if len(data) % 16 != 0:
         raise MTProtoCryptoError(f"AES-256-IGE plaintext length must be a multiple of 16, got {len(data)}")
 
+    if Cipher is None or algorithms is None or modes is None:
+        raise MTProtoCryptoError(
+            "MTProto AES-256-IGE requires 'shircrypt' or 'cryptography'. "
+            "Install with: pip install shirdal[crypto]"
+        )
     encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
     iv_c = iv[:16]
     iv_p = iv[16:]
@@ -86,6 +93,11 @@ def aes_ige_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
     if len(data) % 16 != 0:
         raise MTProtoCryptoError(f"AES-256-IGE ciphertext length must be a multiple of 16, got {len(data)}")
 
+    if Cipher is None or algorithms is None or modes is None:
+        raise MTProtoCryptoError(
+            "MTProto AES-256-IGE requires 'shircrypt' or 'cryptography'. "
+            "Install with: pip install shirdal[crypto]"
+        )
     decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
     iv_c = iv[:16]
     iv_p = iv[16:]
@@ -212,6 +224,47 @@ class AuthKey:
         if msg_key != expected_msg_key:
             raise MTProtoCryptoError("msg_key verification failed (tampered or wrong key)")
         return padded
+
+    def encrypt_wire_message(
+        self,
+        salt: int,
+        session_id: int,
+        msg_id: int,
+        seq_no: int,
+        body: bytes,
+        *,
+        from_client: bool = True,
+    ) -> bytes:
+        """Fused wire-header + padding + MTProto 2.0 packet encryption."""
+        if self._native is not None and _shircrypt is self._native_mod and hasattr(self._native, "seal_wire_message"):
+            try:
+                return self._native.seal_wire_message(
+                    salt, session_id, msg_id, seq_no, body, from_client=from_client
+                )
+            except ValueError as exc:
+                raise MTProtoCryptoError(str(exc)) from exc
+        inner = struct.pack("<qQqIi", salt, session_id, msg_id, seq_no, len(body)) + body
+        return self.encrypt_packet(inner, from_client=from_client)
+
+    def decrypt_wire_message(
+        self,
+        packet: bytes,
+        *,
+        from_client: bool = False,
+    ) -> tuple[int, int, int, int, bytes]:
+        """Decrypt and unpack (salt, session_id, msg_id, seq_no, body)."""
+        if self._native is not None and _shircrypt is self._native_mod and hasattr(self._native, "open_wire_message"):
+            try:
+                return self._native.open_wire_message(packet, from_client=from_client)
+            except ValueError as exc:
+                raise MTProtoCryptoError(str(exc)) from exc
+        padded = self.decrypt_packet(packet, from_client=from_client)
+        if len(padded) < 32:
+            raise MTProtoCryptoError("Decrypted MTProto wire payload too short")
+        salt, session_id, msg_id, seq_no, msg_len = struct.unpack_from("<qQqIi", padded, 0)
+        if 32 + msg_len > len(padded):
+            raise MTProtoCryptoError("Invalid inner msg_len in MTProto packet")
+        return salt, session_id, msg_id, seq_no, padded[32 : 32 + msg_len]
 
 
 def rsa_fingerprint(n: int, e: int) -> int:

@@ -331,3 +331,59 @@ class AntiFloodAdapter:
             chat_id,
             lambda: self.inner.get_chat(chat_id),
         )
+
+
+class AdaptiveRateLimiter:
+    """Adaptive token-pacing limiter that backs off on FLOOD_WAIT and recovers on successes."""
+
+    def __init__(
+        self,
+        *,
+        base_interval: float = 0.0,
+        min_interval: float = 0.0,
+        max_interval: float = 5.0,
+        backoff_factor: float = 2.0,
+        recovery_factor: float = 0.9,
+        success_threshold: int = 10,
+    ) -> None:
+        self.base_interval = max(0.0, float(base_interval))
+        self.min_interval = max(0.0, float(min_interval))
+        self.max_interval = max(self.min_interval, float(max_interval))
+        self.backoff_factor = max(1.1, float(backoff_factor))
+        self.recovery_factor = min(0.99, max(0.1, float(recovery_factor)))
+        self.success_threshold = max(1, int(success_threshold))
+
+        self.current_interval = self.base_interval
+        self._success_streak = 0
+        self._last_sent_at = 0.0
+        self._blocked_until = 0.0
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            wait_for = max(0.0, self._blocked_until - now)
+            if self.current_interval > 0.0 and self._last_sent_at > 0.0:
+                since_last = now - self._last_sent_at
+                wait_for = max(wait_for, self.current_interval - since_last)
+            if wait_for > 0.0:
+                await asyncio.sleep(wait_for)
+            self._last_sent_at = time.monotonic()
+
+    def record_flood_wait(self, wait_seconds: float) -> float:
+        self._success_streak = 0
+        now = time.monotonic()
+        self._blocked_until = max(self._blocked_until, now + max(0.0, float(wait_seconds)))
+        if self.current_interval <= 0.0:
+            self.current_interval = min(self.max_interval, max(0.05, float(wait_seconds) * 0.05))
+        else:
+            self.current_interval = min(self.max_interval, self.current_interval * self.backoff_factor)
+        return self.current_interval
+
+    def record_success(self) -> None:
+        self._success_streak += 1
+        if self._success_streak >= self.success_threshold:
+            self._success_streak = 0
+            if self.current_interval > self.min_interval:
+                nxt = self.current_interval * self.recovery_factor
+                self.current_interval = self.min_interval if nxt < max(self.min_interval, 1e-4) else nxt

@@ -8,6 +8,9 @@ ping_delay_disconnect keepalive, and automatic reconnect with pending-request re
 from __future__ import annotations
 
 import asyncio
+import itertools
+import re
+from enum import IntEnum
 import logging
 import os
 import struct
@@ -17,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from shirdal.mtproto.auth import HandshakeSession, RSAPublicKey
-from shirdal.mtproto.crypto import MTProtoCryptoError
+from shirdal.mtproto.crypto import MTProtoCryptoError, crypto_backend
 from shirdal.mtproto.session import (
     BAD_MSG_NOTIFICATION_ID,
     BAD_SERVER_SALT_ID,
@@ -29,7 +32,7 @@ from shirdal.mtproto.session import (
     MTProtoWire,
 )
 from shirdal.mtproto.tl_codec import TLReader, TLWriter
-from shirdal.mtproto.transport import MTProtoTransportError, TCPAbridgedTransport
+from shirdal.mtproto.transport import MTProtoTransportError, create_transport
 
 _LOG = logging.getLogger("shirdal.mtproto")
 
@@ -39,6 +42,7 @@ NEW_SESSION_CREATED_ID = 0x9EC20908
 PING_DELAY_DISCONNECT_ID = 0xF3427B8C
 MSG_DETAILED_INFO_ID = 0x276D3EC6
 MSG_NEW_DETAILED_INFO_ID = 0x809DB6DF
+GET_FUTURE_SALTS_ID = 0xB921BD04
 FUTURE_SALTS_ID = 0xAE500895
 MSGS_STATE_INFO_ID = 0x04DEB57D
 MSGS_ALL_INFO_ID = 0x8CC0D131
@@ -47,7 +51,6 @@ DESTROY_SESSION_NONE_ID = 0x62D350C9
 
 _SERVICE_IDS = {
     MSGS_ACK_ID,
-    FUTURE_SALTS_ID,
     MSGS_STATE_INFO_ID,
     MSGS_ALL_INFO_ID,
     DESTROY_SESSION_OK_ID,
@@ -68,6 +71,111 @@ UpdateCallback = Callable[[bytes], Awaitable[None]]
 WrapCallback = Callable[[bytes], bytes]
 
 
+
+
+
+class AdaptiveRateLimiter:
+    """Adaptive token-pacing limiter that backs off on FLOOD_WAIT and recovers on successes."""
+
+    def __init__(
+        self,
+        *,
+        base_interval: float = 0.0,
+        min_interval: float = 0.0,
+        max_interval: float = 5.0,
+        backoff_factor: float = 2.0,
+        recovery_factor: float = 0.9,
+        success_threshold: int = 10,
+    ) -> None:
+        self.base_interval = max(0.0, float(base_interval))
+        self.min_interval = max(0.0, float(min_interval))
+        self.max_interval = max(self.min_interval, float(max_interval))
+        self.backoff_factor = max(1.1, float(backoff_factor))
+        self.recovery_factor = min(0.99, max(0.1, float(recovery_factor)))
+        self.success_threshold = max(1, int(success_threshold))
+
+        self.current_interval = self.base_interval
+        self._success_streak = 0
+        self._last_sent_at = 0.0
+        self._blocked_until = 0.0
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            wait_for = max(0.0, self._blocked_until - now)
+            if self.current_interval > 0.0 and self._last_sent_at > 0.0:
+                since_last = now - self._last_sent_at
+                wait_for = max(wait_for, self.current_interval - since_last)
+            if wait_for > 0.0:
+                await asyncio.sleep(wait_for)
+            self._last_sent_at = time.monotonic()
+
+    def record_flood_wait(self, wait_seconds: float) -> float:
+        self._success_streak = 0
+        now = time.monotonic()
+        self._blocked_until = max(self._blocked_until, now + max(0.0, float(wait_seconds)))
+        if self.current_interval <= 0.0:
+            self.current_interval = min(self.max_interval, max(0.05, float(wait_seconds) * 0.05))
+        else:
+            self.current_interval = min(self.max_interval, self.current_interval * self.backoff_factor)
+        return self.current_interval
+
+    def record_success(self) -> None:
+        self._success_streak += 1
+        if self._success_streak >= self.success_threshold:
+            self._success_streak = 0
+            if self.current_interval > self.min_interval:
+                nxt = self.current_interval * self.recovery_factor
+                self.current_interval = self.min_interval if nxt < max(self.min_interval, 1e-4) else nxt
+
+class Priority(IntEnum):
+    """Outbound RPC priority levels for MTProtoSender."""
+
+    CRITICAL = 0
+    HIGH = 1
+    NORMAL = 2
+    LOW = 3
+
+
+_FLOOD_RE = re.compile(r"FLOOD_WAIT_(\d+)")
+
+@dataclass(slots=True)
+class MTProtoMetrics:
+    """Lightweight runtime telemetry for MTProtoSender."""
+
+    rpc_total: int = 0
+    rpc_errors: int = 0
+    reconnects: int = 0
+    resends: int = 0
+    bytes_sent: int = 0
+    bytes_received: int = 0
+    last_rtt_ms: float = 0.0
+    _rtt_sum_ms: float = 0.0
+    _rtt_count: int = 0
+
+    @property
+    def avg_rtt_ms(self) -> float:
+        return self._rtt_sum_ms / self._rtt_count if self._rtt_count else 0.0
+
+    def record_rtt(self, rtt_ms: float) -> None:
+        self.last_rtt_ms = float(rtt_ms)
+        self._rtt_sum_ms += self.last_rtt_ms
+        self._rtt_count += 1
+
+    def snapshot(self) -> dict[str, int | float | str]:
+        return {
+            "rpc_total": self.rpc_total,
+            "rpc_errors": self.rpc_errors,
+            "reconnects": self.reconnects,
+            "resends": self.resends,
+            "bytes_sent": self.bytes_sent,
+            "bytes_received": self.bytes_received,
+            "last_rtt_ms": round(self.last_rtt_ms, 2),
+            "avg_rtt_ms": round(self.avg_rtt_ms, 2),
+            "crypto_backend": crypto_backend(),
+        }
+
 class MTProtoSender:
     def __init__(
         self,
@@ -82,6 +190,11 @@ class MTProtoSender:
         reconnect: bool = True,
         transport_timeout: float = 15.0,
         proxy: Any = None,
+        transport_mode: str = "abridged",
+        fallback_modes: tuple[str, ...] | list[str] = (),
+        mtproxy_secret: bytes | str | None = None,
+        faketls_domain: str | None = None,
+        rate_limiter: AdaptiveRateLimiter | None = None,
     ) -> None:
         self.state = state
         self.wire = MTProtoWire(state)
@@ -94,7 +207,11 @@ class MTProtoSender:
         self.reconnect_enabled = reconnect
         self.transport_timeout = transport_timeout
         self.proxy = proxy
-        self.transport = TCPAbridgedTransport(state.host, state.port, timeout=transport_timeout, proxy=proxy)
+        self.transport_mode = transport_mode
+        self.fallback_modes = tuple(fallback_modes)
+        self.mtproxy_secret = mtproxy_secret
+        self.faketls_domain = faketls_domain
+        self.transport: Any = self._build_transport(self.transport_mode)
 
         self._pending: dict[int, _Request] = {}
         self._inited = False
@@ -104,6 +221,12 @@ class MTProtoSender:
         self._reconnect_lock = asyncio.Lock()
         self._reconnect_tasks: set[asyncio.Task[None]] = set()
         self._time_synced = False
+        self._future_salts: list[tuple[int, int, int]] = []
+        self.metrics = MTProtoMetrics()
+        self.rate_limiter = rate_limiter or AdaptiveRateLimiter(base_interval=0.0)
+        self._send_queue: asyncio.PriorityQueue[tuple[int, int, _Request]] = asyncio.PriorityQueue()
+        self._queue_seq = itertools.count()
+        self._send_task: asyncio.Task[None] | None = None
 
     # ---------------------------------------------------------------- lifecycle
     @property
@@ -115,15 +238,38 @@ class MTProtoSender:
             return
         await self._open()
         self._running = True
+        self._send_task = asyncio.create_task(self._send_loop())
         self._recv_task = asyncio.create_task(self._recv_loop())
         if self.ping_interval > 0:
             self._ping_task = asyncio.create_task(self._ping_loop())
 
-    async def _open(self) -> None:
-        self.transport = TCPAbridgedTransport(
-            self.state.host, self.state.port, timeout=self.transport_timeout, proxy=self.proxy
+    def _build_transport(self, mode: str) -> Any:
+        return create_transport(
+            self.state.host,
+            self.state.port,
+            mode=mode,
+            timeout=self.transport_timeout,
+            proxy=self.proxy,
+            dc_id=self.state.dc_id,
+            secret=self.mtproxy_secret,
+            domain=self.faketls_domain,
         )
-        await self.transport.connect()
+
+    async def _open(self) -> None:
+        modes = [self.transport_mode] + [m for m in self.fallback_modes if m != self.transport_mode]
+        last_exc: Exception | None = None
+        for mode in modes:
+            candidate = self._build_transport(mode)
+            try:
+                await candidate.connect()
+                self.transport = candidate
+                break
+            except (MTProtoTransportError, OSError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                await candidate.close()
+        else:
+            assert last_exc is not None
+            raise last_exc
         if self.state.auth_key is None:
             await self._handshake()
         self._inited = False
@@ -150,11 +296,12 @@ class MTProtoSender:
     async def disconnect(self) -> None:
         self._running = False
         current = asyncio.current_task()
-        for task in (self._ping_task, self._recv_task):
+        for task in (self._ping_task, self._send_task, self._recv_task):
             if task is not None and task is not current:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         self._ping_task = None
+        self._send_task = None
         self._recv_task = None
         for rtask in list(self._reconnect_tasks):
             if rtask is not current:
@@ -180,20 +327,105 @@ class MTProtoSender:
         await self._send_request(req)
         try:
             await asyncio.wait_for(asyncio.shield(req.future), timeout=timeout)
-            return (time.perf_counter() - t0) * 1000.0
+            rtt = (time.perf_counter() - t0) * 1000.0
+            self.metrics.record_rtt(rtt)
+            return rtt
         finally:
             self._pending.pop(req.msg_id, None)
 
-    async def invoke(self, payload: bytes, *, timeout: float = 20.0) -> bytes:
+    def _ensure_send_loop(self) -> None:
+        if self._send_task is None or self._send_task.done():
+            self._send_task = asyncio.create_task(self._send_loop())
+
+    async def _send_loop(self) -> None:
+        while self._running:
+            _prio, _seq, req = await self._send_queue.get()
+            try:
+                if req.future.done():
+                    continue
+                await self.rate_limiter.acquire()
+                await self._send_request(req)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("MTProto priority send failed: %s", exc)
+            finally:
+                self._send_queue.task_done()
+
+    async def invoke(
+        self,
+        payload: bytes,
+        *,
+        timeout: float = 20.0,
+        priority: Priority | int = Priority.NORMAL,
+    ) -> bytes:
         if not self._running:
             raise ConnectionError("MTProto sender is not connected.")
         loop = asyncio.get_running_loop()
+        self.metrics.rpc_total += 1
         req = _Request(payload=payload, future=loop.create_future())
-        await self._send_request(req)
+        self._ensure_send_loop()
+        await self._send_queue.put((int(priority), next(self._queue_seq), req))
         try:
             return await asyncio.wait_for(asyncio.shield(req.future), timeout=timeout)
         finally:
             self._pending.pop(req.msg_id, None)
+
+    async def invoke_many(self, payloads: list[bytes] | tuple[bytes, ...], *, timeout: float = 20.0) -> list[bytes]:
+        """Batch multiple RPC payloads into a single msg_container#73f1f8dc packet."""
+        if not self._running:
+            raise ConnectionError("MTProto sender is not connected.")
+        if not payloads:
+            return []
+        if len(payloads) == 1:
+            return [await self.invoke(payloads[0], timeout=timeout)]
+        loop = asyncio.get_running_loop()
+        items: list[tuple[int, int, bytes]] = []
+        reqs: list[_Request] = []
+        for idx, raw_payload in enumerate(payloads):
+            body = raw_payload
+            if idx == 0 and not self._inited and self.wrap_first is not None:
+                body = self.wrap_first(body)
+                self._inited = True
+            msg_id = self.state.next_msg_id()
+            seq_no = self.state.next_seq_no(content_related=True)
+            req = _Request(payload=body, future=loop.create_future(), content_related=True, msg_id=msg_id)
+            self._pending[msg_id] = req
+            items.append((msg_id, seq_no, body))
+            reqs.append(req)
+        container_body = self.wire.pack_container(items)
+        _, pkt = self.wire.pack_encrypted(container_body, content_related=False)
+        try:
+            await self.transport.send(pkt)
+            self.metrics.bytes_sent += len(pkt)
+        except (MTProtoTransportError, OSError) as exc:
+            _LOG.warning("MTProto container send failed (%s); will resend after reconnect.", exc)
+            if self.reconnect_enabled and self._running:
+                self._spawn_reconnect()
+        try:
+            return list(await asyncio.wait_for(asyncio.gather(*(asyncio.shield(r.future) for r in reqs)), timeout=timeout))
+        finally:
+            for r in reqs:
+                self._pending.pop(r.msg_id, None)
+
+    def rotate_salt_if_needed(self, now: int | None = None) -> int:
+        """Switch to a valid cached future salt if one covers the current timestamp."""
+        ts = int(time.time()) + self.state.time_offset if now is None else int(now)
+        self._future_salts = [item for item in self._future_salts if item[1] > ts]
+        for valid_since, valid_until, salt in self._future_salts:
+            if valid_since <= ts < valid_until:
+                self.state.server_salt = salt
+                return salt
+        return self.state.server_salt
+
+    async def request_future_salts(self, num: int = 8) -> None:
+        """Ask Telegram for future server salts to avoid bad_server_salt roundtrips."""
+        if not self._running:
+            return
+        w = TLWriter()
+        w.write_uint(GET_FUTURE_SALTS_ID)
+        w.write_int(max(1, min(64, int(num))))
+        await self._send_service(w.to_bytes())
 
     async def _send_request(self, req: _Request) -> None:
         body = req.payload
@@ -206,6 +438,7 @@ class MTProtoSender:
         self._pending[msg_id] = req
         try:
             await self.transport.send(pkt)
+            self.metrics.bytes_sent += len(pkt)
         except (MTProtoTransportError, OSError) as exc:
             _LOG.warning("MTProto send failed (%s); will resend after reconnect.", exc)
             if self.reconnect_enabled and self._running:
@@ -228,6 +461,7 @@ class MTProtoSender:
         if req is None or req.future.done():
             return
         req.resends += 1
+        self.metrics.resends += 1
         if req.resends > 5:
             req.future.set_exception(ConnectionError("Too many MTProto resends."))
             return
@@ -242,6 +476,7 @@ class MTProtoSender:
         _, pkt = self.wire.pack_encrypted(body, content_related=False)
         try:
             await self.transport.send(pkt)
+            self.metrics.bytes_sent += len(pkt)
         except (MTProtoTransportError, OSError) as exc:
             _LOG.debug("Service message send failed: %s", exc)
 
@@ -258,6 +493,7 @@ class MTProtoSender:
             try:
                 _, pkt = self.wire.pack_encrypted(w.to_bytes(), content_related=True)
                 await self.transport.send(pkt)
+                self.metrics.bytes_sent += len(pkt)
             except Exception as exc:  # noqa: BLE001
                 _LOG.warning("MTProto keepalive ping failed: %s", exc)
 
@@ -271,6 +507,7 @@ class MTProtoSender:
                 try:
                     await self.transport.close()
                     await self._open()
+                    self.metrics.reconnects += 1
                     _LOG.info("MTProto reconnected to DC %s.", self.state.dc_id)
                     if self._recv_task is None or self._recv_task.done():
                         self._recv_task = asyncio.create_task(self._recv_loop())
@@ -288,6 +525,7 @@ class MTProtoSender:
         while self._running:
             try:
                 raw_pkt = await self.transport.recv()
+                self.metrics.bytes_received += len(raw_pkt)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -336,9 +574,13 @@ class MTProtoSender:
             try:
                 _, res = self.wire.unpack_rpc_result(body)
             except MTProtoRPCError as exc:
+                self.metrics.rpc_errors += 1
+                if (m := _FLOOD_RE.search(exc.message)) is not None:
+                    self.rate_limiter.record_flood_wait(int(m.group(1)))
                 if req is not None and not req.future.done():
                     req.future.set_exception(exc)
                 return
+            self.rate_limiter.record_success()
             if req is not None and not req.future.done():
                 req.future.set_result(res)
             return
@@ -350,7 +592,7 @@ class MTProtoSender:
 
         if cid == BAD_MSG_NOTIFICATION_ID:
             bad_id, _bad_seq, code = self.wire.handle_bad_msg_notification(body)
-            if code in (16, 17):
+            if code in (16, 17, 18, 19, 20):
                 self.state.sync_time_offset(msg_id)
                 self.state._last_msg_id = 0
                 await self._resend(bad_id)
@@ -366,6 +608,22 @@ class MTProtoSender:
                     req.future.set_exception(
                         MTProtoRPCError(400, f"BAD_MSG_NOTIFICATION_{code}")
                     )
+            return
+
+        if cid == FUTURE_SALTS_ID:
+            r = TLReader(body)
+            r.read_uint()  # future_salts#ae500895
+            _req_msg_id = r.read_long()
+            now_ts = r.read_int()
+            count = r.read_int()
+            salts: list[tuple[int, int, int]] = []
+            for _ in range(count):
+                valid_since = r.read_int()
+                valid_until = r.read_int()
+                salt = r.read_long()
+                salts.append((valid_since, valid_until, salt))
+            self._future_salts = salts
+            self.rotate_salt_if_needed(now_ts)
             return
 
         if cid == NEW_SESSION_CREATED_ID:

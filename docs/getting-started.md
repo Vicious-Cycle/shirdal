@@ -1,6 +1,6 @@
 # Getting Started
 
-Shirdal requires **Python 3.11+**. `BotAPIAdapter` requires zero external HTTP libraries, and `cryptography` is included out of the box for `NativeMTProtoAdapter` and `EncryptedStorage`.
+Shirdal requires **Python 3.11+**. `BotAPIAdapter` requires zero external HTTP libraries, and `shircrypt` is included out of the box for fast `NativeMTProtoAdapter` cryptography.
 
 ## Installation
 

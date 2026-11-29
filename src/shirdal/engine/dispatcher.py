@@ -9,6 +9,7 @@ from typing import Any
 from shirdal.core.adapter import TransportAdapter
 from shirdal.core.events import ChatRef, EventType, MessageEvent, UpdateEvent
 from shirdal.engine.context import Context
+from shirdal.engine.di import wrap_di_handler
 from shirdal.engine.filters import Filter
 from shirdal.engine.fsm import FSMStorage, FSMStrategy, MemoryStorage
 from shirdal.guard.middleware import Middleware, NextHandler
@@ -113,7 +114,7 @@ class Dispatcher:
         return before - len(self._routes)
 
     def _build_chain(self, handler: ContextHandler) -> NextHandler:
-        call_next: NextHandler = handler
+        call_next: NextHandler = wrap_di_handler(handler)
         for mw in reversed(self._middlewares):
             prev = call_next
 

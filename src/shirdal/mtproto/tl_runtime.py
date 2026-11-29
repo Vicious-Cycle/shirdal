@@ -340,8 +340,19 @@ def random_long() -> int:
     return struct.unpack("<q", os.urandom(8))[0]
 
 
+def load_schema(tl_path: str | Path | None = None, *, tl_text: str | None = None) -> Schema:
+    """Load a custom or updated .tl schema without needing a library release."""
+    if tl_text is not None:
+        return Schema(tl_text)
+    p = Path(tl_path) if tl_path is not None else SCHEMA_PATH
+    return Schema(p.read_text(encoding="utf-8"))
+
+
 @lru_cache(maxsize=1)
 def get_schema() -> Schema:
+    override = os.environ.get("SHIRDAL_API_TL")
+    if override and Path(override).is_file():
+        return load_schema(override)
     tl_size = SCHEMA_PATH.stat().st_size
     if SCHEMA_CACHE_PATH.exists():
         try:
@@ -378,6 +389,7 @@ __all__ = [
     "api_layer",
     "deserialize",
     "get_schema",
+    "load_schema",
     "random_long",
     "serialize",
 ]

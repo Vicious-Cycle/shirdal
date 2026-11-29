@@ -115,7 +115,7 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     print(f"Python: {py_ver} ({'OK' if py_ok else 'FAIL: requires >=3.11'})")
     print(f"SQLite: {sqlite3.sqlite_version} (OK)")
 
-    optional = ("uvloop", "msgspec", "telethon", "hydrogram", "redis", "cryptography")
+    optional = ("shircrypt", "uvloop", "msgspec", "telethon", "hydrogram", "redis", "cryptography")
     for pkg in optional:
         found = importlib.util.find_spec(pkg) is not None
         print(f"  - {pkg}: {'installed' if found else 'not installed'}")
@@ -132,6 +132,44 @@ def cmd_run(args: argparse.Namespace) -> int:
     runpy.run_path(str(script.name), run_name="__main__")
     return 0
 
+
+
+def cmd_migrate_session(args: argparse.Namespace) -> int:
+    from shirdal.mtproto.migrate import detect_and_migrate_session
+
+    state = detect_and_migrate_session(args.source, args.target, source_type=args.from_type)
+    print(f"Migrated session to {args.target} (DC {state.dc_id}, layer {state.layer})")
+    return 0
+
+
+def cmd_studio(args: argparse.Namespace) -> int:
+    import asyncio
+    from shirdal.engine import Dispatcher
+    from shirdal.studio import ShirdalStudio
+
+    disp = Dispatcher()
+    if args.target and Path(args.target).exists():
+        ns = runpy.run_path(str(Path(args.target).resolve()))
+        bot = ns.get("bot")
+        if bot is not None and hasattr(bot, "dispatcher"):
+            disp = bot.dispatcher
+        elif isinstance(ns.get("dispatcher"), Dispatcher):
+            disp = ns["dispatcher"]
+
+    async def _serve() -> None:
+        studio = ShirdalStudio(disp, host=args.host, port=args.port)
+        port = await studio.start()
+        print(f"Shirdal Studio running at http://{args.host}:{port}")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await studio.stop()
+
+    try:
+        asyncio.run(_serve())
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -157,6 +195,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run a shirdal entry script")
     p_run.add_argument("target", nargs="?", default="main.py", help="Path to main.py")
     p_run.set_defaults(func=cmd_run)
+
+    p_mig = sub.add_parser("migrate-session", help="Migrate Pyrogram/Kurigram or Telethon .session to Shirdal")
+    p_mig.add_argument("source", help="Path to source .session SQLite file")
+    p_mig.add_argument("target", help="Output Shirdal .sqlite session path")
+    p_mig.add_argument(
+        "--from",
+        dest="from_type",
+        choices=("auto", "pyrogram", "kurigram", "telethon"),
+        default="auto",
+        help="Source session format",
+    )
+    p_mig.set_defaults(func=cmd_migrate_session)
+
+    p_studio = sub.add_parser("studio", help="Launch Shirdal Studio local dev dashboard & simulator")
+    p_studio.add_argument("target", nargs="?", default=None, help="Optional path to main.py")
+    p_studio.add_argument("--host", default="127.0.0.1", help="Bind host")
+    p_studio.add_argument("--port", type=int, default=8765, help="Bind port")
+    p_studio.set_defaults(func=cmd_studio)
 
     return parser
 

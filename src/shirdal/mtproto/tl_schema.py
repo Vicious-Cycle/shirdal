@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import keyword
 import re
 import zlib
 from dataclasses import dataclass, field
@@ -294,4 +295,60 @@ def generate_python_module(schema_text: str) -> str:
         lines.append(f"CONSTRUCTOR_REGISTRY[{cls_name}.CONSTRUCTOR_ID] = {cls_name}")
         lines.append("")
 
+    return "\n".join(lines)
+
+
+def _py_type_hint(type_name: str, is_vector: bool) -> str:
+    base = _PRIMITIVE_PY_TYPES.get(type_name, "dict[str, Any] | Any")
+    return f"list[{base}]" if is_vector else base
+
+
+def generate_pyi_stubs(schema_text: str) -> str:
+    """Generate a .pyi typing stub with TypedDict constructors and @overload invoke signatures."""
+    defs = parse_tl_schema(schema_text)
+    lines = [
+        "# Auto-generated MTProto TL typing stubs for IDE autocomplete and mypy.",
+        "from __future__ import annotations",
+        "",
+        "from typing import Any, Literal, TypedDict, overload",
+        "",
+    ]
+    seen_classes: set[str] = set()
+    for d in defs:
+        if d.is_function:
+            continue
+        cls_name = _tl_class_name(d.name)
+        if keyword.iskeyword(cls_name) or cls_name in seen_classes:
+            continue
+        seen_classes.add(cls_name)
+        lines.append(f"class {cls_name}(TypedDict, total=False):")
+        lines.append(f'    _: Literal["{d.name}"]')
+        for p in d.params:
+            if p.is_flag_holder or keyword.iskeyword(p.name):
+                continue
+            lines.append(f"    {p.name}: {_py_type_hint(p.type_name, p.is_vector)}")
+        lines.append("")
+
+    lines.append("class MTProtoInvokerStub:")
+    seen_funcs: set[str] = set()
+    for d in defs:
+        if not d.is_function or d.name in seen_funcs:
+            continue
+        seen_funcs.add(d.name)
+        args = [f'self, method: Literal["{d.name}"]']
+        kw_args: list[str] = []
+        for p in d.params:
+            if p.is_flag_holder or keyword.iskeyword(p.name):
+                continue
+            hint = _py_type_hint(p.type_name, p.is_vector)
+            if p.flag_field is not None:
+                kw_args.append(f"{p.name}: {hint} | None = ...")
+            else:
+                kw_args.append(f"{p.name}: {hint} = ...")
+        sig = ", ".join(args + (["*"] + kw_args if kw_args else []))
+        lines.append("    @overload")
+        lines.append(f"    async def invoke({sig}) -> Any: ...")
+    lines.append("    @overload")
+    lines.append("    async def invoke(self, method: str, **params: Any) -> Any: ...")
+    lines.append("")
     return "\n".join(lines)

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+from collections import deque
 import sqlite3
 import struct
 import time
@@ -11,6 +14,7 @@ from pathlib import Path
 
 from shirdal._fs import secure_file
 from shirdal.mtproto.crypto import AuthKey, MTProtoCryptoError
+from shirdal.mtproto.errors import MTProtoRPCError, parse_rpc_error
 from shirdal.mtproto.tl_codec import GZIP_PACKED_ID, TLReader, TLWriter, unpack_gzip
 
 MSG_CONTAINER_ID = 0x73F1F8DC
@@ -21,13 +25,53 @@ RPC_RESULT_ID = 0xF35C6D01
 RPC_ERROR_ID = 0x2144CA19
 
 
-class MTProtoRPCError(Exception):
-    """Raised when Telegram returns rpc_error#2144ca19."""
 
-    def __init__(self, code: int, message: str) -> None:
-        self.code = int(code)
-        self.message = message
-        super().__init__(f"[{self.code}] {self.message}")
+_SESSION_MAGIC = b"SK1"
+
+
+def _derive_session_keys(secret: str | bytes) -> tuple[bytes, bytes]:
+    raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    master = hashlib.sha256(raw).digest()
+    return (
+        hashlib.sha256(master + b":session-enc").digest(),
+        hashlib.sha256(master + b":session-mac").digest(),
+    )
+
+
+def _seal_auth_key(auth_key: bytes, secret: str | bytes) -> bytes:
+    from shirdal.mtproto.crypto import _shircrypt
+    enc_key, mac_key = _derive_session_keys(secret)
+    nonce = os.urandom(16)
+    if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
+        ct = _shircrypt.ctr256_crypt(auth_key, enc_key, nonce)
+    else:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        c = Cipher(algorithms.AES(enc_key), modes.CTR(nonce)).encryptor()
+        ct = c.update(auth_key) + c.finalize()
+    tag = hmac.new(mac_key, _SESSION_MAGIC + nonce + ct, hashlib.sha256).digest()
+    return _SESSION_MAGIC + nonce + tag + ct
+
+
+def _open_auth_key(blob: bytes, secret: str | bytes | None) -> bytes:
+    if not blob.startswith(_SESSION_MAGIC):
+        return blob
+    if secret is None:
+        raise MTProtoCryptoError("Encrypted session requires secret (or SHIRDAL_SESSION_SECRET).")
+    if len(blob) < 3 + 16 + 32 + 256:
+        raise MTProtoCryptoError("Corrupted encrypted session auth_key.")
+    nonce = blob[3:19]
+    tag = blob[19:51]
+    ct = blob[51:]
+    enc_key, mac_key = _derive_session_keys(secret)
+    expected = hmac.new(mac_key, _SESSION_MAGIC + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise MTProtoCryptoError("Session auth_key HMAC verification failed (wrong secret or tampered).")
+    from shirdal.mtproto.crypto import _shircrypt
+    if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
+        return _shircrypt.ctr256_crypt(ct, enc_key, nonce)
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    d = Cipher(algorithms.AES(enc_key), modes.CTR(nonce)).decryptor()
+    return d.update(ct) + d.finalize()
 
 
 @dataclass(slots=True)
@@ -39,7 +83,7 @@ class MTProtoSessionState:
     port: int = 443
     auth_key: AuthKey | None = None
     server_salt: int = 0
-    layer: int = 195
+    layer: int = 234
     session_id: int = field(default_factory=lambda: struct.unpack("<Q", os.urandom(8))[0])
     time_offset: int = 0
     _last_msg_id: int = 0
@@ -71,7 +115,7 @@ class MTProtoSessionState:
         self.time_offset = server_sec - local_sec
         return self.time_offset
 
-    def save_sqlite(self, db_path: str | Path) -> None:
+    def save_sqlite(self, db_path: str | Path, *, secret: str | bytes | None = None) -> None:
         p = Path(db_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(p) as conn:
@@ -104,7 +148,11 @@ class MTProtoSessionState:
                     self.dc_id,
                     self.host,
                     self.port,
-                    self.auth_key.key if self.auth_key else None,
+                    (
+                        _seal_auth_key(self.auth_key.key, sec)
+                        if (self.auth_key and (sec := (secret if secret is not None else os.environ.get('SHIRDAL_SESSION_SECRET'))))
+                        else (self.auth_key.key if self.auth_key else None)
+                    ),
                     self.server_salt,
                     self.layer,
                 ),
@@ -113,7 +161,7 @@ class MTProtoSessionState:
         secure_file(p)
 
     @classmethod
-    def load_sqlite(cls, db_path: str | Path) -> MTProtoSessionState | None:
+    def load_sqlite(cls, db_path: str | Path, *, secret: str | bytes | None = None) -> MTProtoSessionState | None:
         p = Path(db_path)
         if not p.exists():
             return None
@@ -124,7 +172,8 @@ class MTProtoSessionState:
         if row is None:
             return None
         dc_id, host, port, key_blob, server_salt, layer = row
-        auth_key = AuthKey(bytes(key_blob)) if key_blob is not None else None
+        sec = secret if secret is not None else os.environ.get('SHIRDAL_SESSION_SECRET')
+        auth_key = AuthKey(_open_auth_key(bytes(key_blob), sec)) if key_blob is not None else None
         return cls(
             dc_id=int(dc_id),
             host=str(host),
@@ -138,8 +187,12 @@ class MTProtoSessionState:
 class MTProtoWire:
     """Packs and unpacks encrypted/unencrypted MTProto 2.0 wire messages."""
 
-    def __init__(self, state: MTProtoSessionState) -> None:
+    def __init__(self, state: MTProtoSessionState, *, anti_replay: bool = True, strict_parity: bool = False) -> None:
         self.state = state
+        self.anti_replay = anti_replay
+        self.strict_parity = strict_parity
+        self._seen_order: deque[int] = deque(maxlen=512)
+        self._seen_set: set[int] = set()
 
     def pack_unencrypted(self, body: bytes) -> bytes:
         msg_id = self.state.next_msg_id()
@@ -165,28 +218,34 @@ class MTProtoWire:
         msg_id = self.state.next_msg_id()
         seq_no = self.state.next_seq_no(content_related)
 
-        inner = TLWriter()
-        inner.write_long(self.state.server_salt)
-        inner.write_raw(struct.pack("<Q", self.state.session_id))
-        inner.write_long(msg_id)
-        inner.write_int(seq_no)
-        inner.write_int(len(body))
-        inner.write_raw(body)
-        return msg_id, self.state.auth_key.encrypt_packet(inner.to_bytes(), from_client=True)
+        pkt = self.state.auth_key.encrypt_wire_message(
+            self.state.server_salt,
+            self.state.session_id,
+            msg_id,
+            seq_no,
+            body,
+            from_client=True,
+        )
+        return msg_id, pkt
 
     def unpack_encrypted(self, packet: bytes, *, from_client: bool = False) -> tuple[int, int, bytes]:
         if self.state.auth_key is None:
             raise MTProtoCryptoError("Cannot decrypt packet without AuthKey.")
-        padded = self.state.auth_key.decrypt_packet(packet, from_client=from_client)
-        r = TLReader(padded)
-        _salt = r.read_long()
-        session_id = struct.unpack("<Q", r.read_raw(8))[0]
+        _salt, session_id, msg_id, seq_no, body = self.state.auth_key.decrypt_wire_message(
+            packet, from_client=from_client
+        )
         if session_id != self.state.session_id:
             raise MTProtoCryptoError("Session ID mismatch in decrypted packet.")
-        msg_id = r.read_long()
-        seq_no = r.read_int()
-        msg_len = r.read_int()
-        body = r.read_raw(msg_len)
+        if self.anti_replay and not from_client:
+            if self.strict_parity and (msg_id & 3) not in (1, 3):
+                raise MTProtoCryptoError(f"Invalid server msg_id parity: {msg_id}")
+            if msg_id in self._seen_set:
+                raise MTProtoCryptoError(f"Replay detected: duplicate server msg_id {msg_id}")
+            if len(self._seen_order) == self._seen_order.maxlen:
+                evicted = self._seen_order.popleft()
+                self._seen_set.discard(evicted)
+            self._seen_order.append(msg_id)
+            self._seen_set.add(msg_id)
         if len(body) >= 4 and struct.unpack_from("<I", body, 0)[0] == GZIP_PACKED_ID:
             body = unpack_gzip(TLReader(body))
         return msg_id, seq_no, body
@@ -292,5 +351,5 @@ class MTProtoWire:
             er.read_uint()
             err_code = er.read_int()
             err_msg = er.read_string()
-            raise MTProtoRPCError(err_code, err_msg)
+            raise parse_rpc_error(err_code, err_msg)
         return req_msg_id, inner

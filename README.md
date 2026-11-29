@@ -41,7 +41,7 @@ if __name__ == "__main__":
 
 ## Key Features
 
-- **Ready:** Install `shirdal` with `pip` and start building bots or userbots right away — zero required external HTTP dependencies (only `cryptography` for MTProto).
+- **Ready:** Install `shirdal` with `pip` and start building bots or userbots right away — zero required external HTTP dependencies (`shircrypt` is included for fast MTProto 2.0).
 - **Hybrid:** Run on `BotAPIAdapter` for inline buttons and webhooks while `HybridAdapter` automatically routes files `> 50 MiB` through `NativeMTProtoAdapter`.
 - **Fast:** Boosted by [`shircrypt`](https://github.com/Vicious-Cycle/shircrypt), a memory-safe Rust crypto extension (**4.67x faster** on average than `TgCrypto`, up to **11.84x** on AES-CTR) with optional `uvloop` and `msgspec`.
 - **Modern:** Modular `Router`s, zero-dependency magic filter `F`, `StatesGroup` FSM with Redis/SQLite TTL, and one-line `await ctx.ask()` conversations.

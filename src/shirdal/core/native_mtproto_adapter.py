@@ -7,6 +7,9 @@ by :mod:`shirdal.mtproto.tl_runtime`, so constructor IDs always match the declar
 from __future__ import annotations
 
 import asyncio
+import base64
+import os
+import struct
 import getpass
 import html.parser
 import logging
@@ -239,6 +242,10 @@ class NativeMTProtoAdapter:
         auto_reconnect: bool = True,
         proxy: str | dict[str, Any] | None = None,
         skip_missed_updates: bool = False,
+        transport_mode: str = "abridged",
+        fallback_modes: tuple[str, ...] | list[str] = (),
+        mtproxy_secret: bytes | str | None = None,
+        faketls_domain: str | None = None,
     ) -> None:
         self.api_id = int(api_id)
         self.api_hash = api_hash
@@ -258,6 +265,10 @@ class NativeMTProtoAdapter:
         self._custom_host = host is not None
         self.proxy = proxy
         self.skip_missed_updates = bool(skip_missed_updates)
+        self.transport_mode = transport_mode
+        self.fallback_modes = tuple(fallback_modes)
+        self.mtproxy_secret = mtproxy_secret
+        self.faketls_domain = faketls_domain
 
         loaded = MTProtoSessionState.load_sqlite(self.session_path) if self.session_path else None
         if loaded is not None:
@@ -292,6 +303,7 @@ class NativeMTProtoAdapter:
 
         self._sender = self._make_sender(self.state, main=True)
         self._file_senders: dict[int, MTProtoSender] = {}
+        self._file_sender_locks: dict[int, asyncio.Lock] = {}
         self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue()
         self._connected = False
         self._diff_lock = asyncio.Lock()
@@ -314,6 +326,10 @@ class NativeMTProtoAdapter:
             ping_interval=self._ping_interval if main else 0,
             reconnect=self._auto_reconnect,
             proxy=self.proxy,
+            transport_mode=self.transport_mode,
+            fallback_modes=self.fallback_modes,
+            mtproxy_secret=self.mtproxy_secret,
+            faketls_domain=self.faketls_domain,
         )
 
     def _wrap_init(self, query: bytes) -> bytes:
@@ -348,6 +364,13 @@ class NativeMTProtoAdapter:
     @property
     def transport(self) -> Any:
         return self._sender.transport
+
+    async def __aenter__(self) -> Any:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.disconnect()
 
     async def connect(self) -> None:
         if self._connected:
@@ -536,6 +559,50 @@ class NativeMTProtoAdapter:
             bot_auth_token=tok,
         )
         return self._on_authorized(res)
+
+    async def export_login_token(self, *, except_ids: list[int] | None = None) -> tuple[str, int, bytes]:
+        """Request a QR login token and return (tg_login_url, expires_timestamp, raw_token)."""
+        res = await self.call(
+            "auth.exportLoginToken",
+            api_id=self.api_id,
+            api_hash=self.api_hash,
+            except_ids=list(except_ids or []),
+        )
+        kind = res.get("_") if isinstance(res, dict) else None
+        if kind == "auth.loginTokenMigrateTo":
+            await self._switch_dc(int(res["dc_id"]))
+            res = await self.call("auth.importLoginToken", token=res["token"])
+            kind = res.get("_") if isinstance(res, dict) else None
+        if kind == "auth.loginTokenSuccess":
+            self._on_authorized(res["authorization"])
+            return "", 0, b""
+        if kind != "auth.loginToken":
+            raise AdapterError(f"Unexpected exportLoginToken response: {res!r}")
+        token = bytes(res["token"])
+        b64 = base64.urlsafe_b64encode(token).decode("ascii").rstrip("=")
+        return f"tg://login?token={b64}", int(res["expires"]), token
+
+    async def authorize_qr(
+        self,
+        on_qr: Callable[[str, int], Any] | None = None,
+        *,
+        except_ids: list[int] | None = None,
+        poll_interval: float = 2.0,
+        timeout: float = 120.0,
+    ) -> TLObject:
+        """Run interactive QR-code login loop until scanned and authorized."""
+        deadline = asyncio.get_running_loop().time() + float(timeout)
+        while True:
+            url, expires, _ = await self.export_login_token(except_ids=except_ids)
+            if not url:
+                return {"_": "auth.authorization", "user": {"id": self.self_id, "bot": self.is_bot}}  # type: ignore[return-value]
+            if on_qr is not None:
+                res_cb = on_qr(url, expires)
+                if asyncio.iscoroutine(res_cb):
+                    await res_cb
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AdapterError("QR login timed out.")
+            await asyncio.sleep(min(poll_interval, max(0.2, deadline - asyncio.get_running_loop().time())))
 
     def _on_authorized(self, res: Any) -> TLObject:
         if not isinstance(res, dict):
@@ -1554,6 +1621,11 @@ class NativeMTProtoAdapter:
     async def _file_sender(self, dc_id: int) -> MTProtoSender | None:
         if dc_id == self.state.dc_id or self._custom_host:
             return None
+        lock = self._file_sender_locks.setdefault(dc_id, asyncio.Lock())
+        async with lock:
+            return await self._file_sender_locked(dc_id)
+
+    async def _file_sender_locked(self, dc_id: int) -> MTProtoSender | None:
         sender = self._file_senders.get(dc_id)
         if sender is not None and sender.is_connected:
             return sender
@@ -1716,6 +1788,202 @@ class NativeMTProtoAdapter:
         return ChatRef(id=cid, type=ctype, title=title)
 
     # --------------------------------------------------------------- listening
+    # ------------------------------------------------- forum topics & stories
+    async def create_forum_topic(
+        self,
+        chat_id: int | str,
+        title: str,
+        *,
+        icon_color: int | None = None,
+        icon_emoji_id: int | None = None,
+    ) -> Any:
+        peer = await self._input_peer(chat_id)
+        params: dict[str, Any] = {
+            "peer": peer,
+            "title": title,
+            "random_id": struct.unpack("<q", os.urandom(8))[0],
+        }
+        if icon_color is not None:
+            params["icon_color"] = int(icon_color)
+        if icon_emoji_id is not None:
+            params["icon_emoji_id"] = int(icon_emoji_id)
+        res = await self.call("messages.createForumTopic", **params)
+        await self._absorb(res)
+        return res
+
+    async def edit_forum_topic(
+        self,
+        chat_id: int | str,
+        topic_id: int,
+        *,
+        title: str | None = None,
+        closed: bool | None = None,
+        hidden: bool | None = None,
+    ) -> Any:
+        peer = await self._input_peer(chat_id)
+        params: dict[str, Any] = {"peer": peer, "topic_id": int(topic_id)}
+        if title is not None:
+            params["title"] = title
+        if closed is not None:
+            params["closed"] = bool(closed)
+        if hidden is not None:
+            params["hidden"] = bool(hidden)
+        res = await self.call("messages.editForumTopic", **params)
+        await self._absorb(res)
+        return res
+
+    async def close_forum_topic(self, chat_id: int | str, topic_id: int, *, closed: bool = True) -> Any:
+        return await self.edit_forum_topic(chat_id, topic_id, closed=closed)
+
+    async def get_forum_topics(self, chat_id: int | str, *, query: str = "", limit: int = 50) -> Any:
+        peer = await self._input_peer(chat_id)
+        return await self.call(
+            "messages.getForumTopics",
+            peer=peer,
+            q=query,
+            offset_date=0,
+            offset_id=0,
+            offset_topic=0,
+            limit=int(limit),
+        )
+
+    async def send_story(
+        self,
+        chat_id: int | str,
+        media: dict[str, Any],
+        *,
+        caption: str | None = None,
+        privacy_rules: list[dict[str, Any]] | None = None,
+        period: int | None = None,
+        pinned: bool = False,
+    ) -> Any:
+        peer = await self._input_peer(chat_id)
+        params: dict[str, Any] = {
+            "peer": peer,
+            "media": media,
+            "privacy_rules": privacy_rules or [{"_": "inputPrivacyValueAllowAll"}],
+            "random_id": struct.unpack("<q", os.urandom(8))[0],
+        }
+        if caption is not None:
+            params["caption"] = caption
+        if period is not None:
+            params["period"] = int(period)
+        if pinned:
+            params["pinned"] = True
+        res = await self.call("stories.sendStory", **params)
+        await self._absorb(res)
+        return res
+
+    async def delete_stories(self, chat_id: int | str, story_ids: list[int]) -> Any:
+        peer = await self._input_peer(chat_id)
+        return await self.call("stories.deleteStories", peer=peer, id=[int(x) for x in story_ids])
+
+    async def get_peer_stories(self, chat_id: int | str) -> Any:
+        peer = await self._input_peer(chat_id)
+        return await self.call("stories.getPeerStories", peer=peer)
+
+    # ---------------------------------------------- inline, callbacks & dialogs
+    async def answer_callback_query(
+        self,
+        query_id: int,
+        *,
+        message: str | None = None,
+        alert: bool = False,
+        url: str | None = None,
+        cache_time: int = 0,
+    ) -> bool:
+        params: dict[str, Any] = {"query_id": int(query_id), "cache_time": int(cache_time)}
+        if message is not None:
+            params["message"] = message
+        if alert:
+            params["alert"] = True
+        if url is not None:
+            params["url"] = url
+        return bool(await self.call("messages.setBotCallbackAnswer", **params))
+
+    async def answer_inline_query(
+        self,
+        query_id: int,
+        results: list[dict[str, Any]],
+        *,
+        cache_time: int = 60,
+        private: bool = False,
+        next_offset: str | None = None,
+    ) -> bool:
+        params: dict[str, Any] = {
+            "query_id": int(query_id),
+            "results": results,
+            "cache_time": int(cache_time),
+        }
+        if private:
+            params["private"] = True
+        if next_offset is not None:
+            params["next_offset"] = next_offset
+        return bool(await self.call("messages.setInlineBotResults", **params))
+
+    async def get_inline_bot_results(
+        self,
+        bot: int | str,
+        chat_id: int | str,
+        query: str,
+        *,
+        offset: str = "",
+    ) -> Any:
+        bot_user = self._as_input_user(await self._input_peer(bot))
+        peer = await self._input_peer(chat_id)
+        return await self.call(
+            "messages.getInlineBotResults",
+            bot=bot_user,
+            peer=peer,
+            query=query,
+            offset=offset,
+        )
+
+    async def schedule_message(
+        self,
+        chat_id: int | str,
+        text: str,
+        schedule_date: int,
+        *,
+        reply_to: int | None = None,
+        parse_mode: str | None = "html",
+    ) -> MessageEvent:
+        peer = await self._input_peer(chat_id)
+        msg_text, entities = self._text_and_entities(text, parse_mode)
+        rid = struct.unpack("<q", os.urandom(8))[0]
+        params: dict[str, Any] = {
+            "peer": peer,
+            "message": msg_text,
+            "random_id": rid,
+            "schedule_date": int(schedule_date),
+        }
+        if entities:
+            params["entities"] = entities
+        if reply_to is not None:
+            params["reply_to"] = {"_": "inputReplyToMessage", "reply_to_msg_id": int(reply_to)}
+        res = await self.call("messages.sendMessage", **params)
+        await self._absorb(res)
+        return MessageEvent(
+            id=self._sent_message_id(res, rid) or 0,
+            chat=ChatRef(id=self._marked_from_input(peer), type="unknown"),
+            sender=None,
+            text=msg_text,
+            raw=res,
+        )
+
+    async def get_dialogs(self, *, limit: int = 50, offset_date: int = 0) -> Any:
+        res = await self.call(
+            "messages.getDialogs",
+            offset_date=int(offset_date),
+            offset_id=0,
+            offset_peer={"_": "inputPeerEmpty"},
+            limit=int(limit),
+            hash=0,
+        )
+        if isinstance(res, dict):
+            self._cache_entities(res.get("users", []), res.get("chats", []))
+        return res
+
     async def push_update(self, event: UpdateEvent) -> None:
         await self._queue.put(event)
 

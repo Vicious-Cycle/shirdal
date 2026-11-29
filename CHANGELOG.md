@@ -1,6 +1,10 @@
 # Changelog
 
-## [1.0.26] - 2026-11-29
+## [1.1.0] - 2026-11-29
+
+### Changed
+- **Dependencies:** Switched core MTProto cryptography dependency from `cryptography` to `shircrypt>=1.1.0` (`cryptography` remains available via `shirdal[crypto]` or `shirdal[all]`), and guarded `cryptography` imports across MTProto `transport` and `crypto`.
+- **Tests:** Converted `tests/test_phase37_hardening.py` to `unittest` and fixed `PeerCache` write-skip verification against its persistent SQLite connection.
 
 ### Fixed
 - **Native MTProto downloads:** added `FloodWaitError` retry handling in `download_media` and `auth.exportAuthorization` without resetting `offset`, checked `sender.is_connected` in `_file_sender`, guarded against `photo=None`/`document=None` in `_file_location` & `_media_ref`, and selected best photo size by resolution (`w * h`).

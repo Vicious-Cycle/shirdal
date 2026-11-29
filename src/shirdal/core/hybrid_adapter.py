@@ -39,6 +39,13 @@ class HybridAdapter:
     def is_connected(self) -> bool:
         return self.primary.is_connected
 
+    async def __aenter__(self) -> Any:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.disconnect()
+
     async def connect(self) -> None:
         await self.primary.connect()
         await self.mtproto.connect()
@@ -135,9 +142,17 @@ class HybridAdapter:
         destination: str | Path | None = None,
         progress: Any = None,
     ) -> Path | bytes:
-        return await self.primary.download_media(
-            message, destination=destination, progress=progress
-        )
+        try:
+            return await self.primary.download_media(
+                message, destination=destination, progress=progress
+            )
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "too big" in msg or "file is too big" in msg or "20" in msg:
+                return await self.mtproto.download_media(
+                    message, destination=destination, progress=progress
+                )
+            raise
 
     async def send_reaction(
         self, chat_id: int | str, message_id: int, emoji: str | None

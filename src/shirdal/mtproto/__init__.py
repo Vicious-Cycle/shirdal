@@ -14,6 +14,33 @@ from shirdal.mtproto.crypto import (
     rsa_encrypt_raw,
     rsa_fingerprint,
 )
+from shirdal.mtproto.migrate import (
+    detect_and_migrate_session,
+    migrate_pyrogram_session,
+    migrate_telethon_session,
+)
+from shirdal.mtproto.sender import MTProtoMetrics, Priority
+from shirdal.mtproto.distributed import (
+    RedisPeerCache,
+    RedisUpdateStateStore,
+    UpdateStreamGateway,
+    UpdateStreamWorker,
+    deserialize_update_event,
+    serialize_update_event,
+)
+from shirdal.mtproto.errors import (
+    AuthKeyInvalidError,
+    ChatAdminRequiredError,
+    FloodWaitRPCError,
+    MessageNotModifiedError,
+    MigrateRPCError,
+    PeerFloodError,
+    SessionPasswordNeededError,
+    UserPrivacyRestrictedError,
+    parse_rpc_error,
+)
+from shirdal.mtproto.observability import OpenTelemetryBridge, PrometheusExporter
+from shirdal.mtproto.replay import ReplayAdapter, SessionRecorder
 from shirdal.mtproto.files import (
     BIG_FILE_THRESHOLD,
     DEFAULT_CHUNK_SIZE,
@@ -45,12 +72,20 @@ from shirdal.mtproto.tl_codec import (
 from shirdal.mtproto.tl_schema import (
     TLDefinition,
     TLParam,
+    generate_pyi_stubs,
     generate_python_module,
     parse_tl_schema,
 )
 from shirdal.mtproto.transport import (
+    FakeTLSTransport,
     MTProtoTransportError,
+    Obfuscated2Transport,
+    ProxyConfig,
     TCPAbridgedTransport,
+    TCPIntermediatePaddedTransport,
+    TCPIntermediateTransport,
+    create_transport,
+    parse_mtproxy_secret,
 )
 from shirdal.mtproto.updates import (
     PeerCache,
@@ -73,6 +108,7 @@ __all__ = [
     "TLDefinition",
     "parse_tl_schema",
     "generate_python_module",
+    "generate_pyi_stubs",
     "MTProtoCryptoError",
     "AuthKey",
     "aes_ige_encrypt",
@@ -86,7 +122,14 @@ __all__ = [
     "HandshakeSession",
     "derive_tmp_aes_key_iv",
     "MTProtoTransportError",
+    "ProxyConfig",
     "TCPAbridgedTransport",
+    "TCPIntermediateTransport",
+    "TCPIntermediatePaddedTransport",
+    "Obfuscated2Transport",
+    "FakeTLSTransport",
+    "create_transport",
+    "parse_mtproxy_secret",
     "MSG_CONTAINER_ID",
     "MSGS_ACK_ID",
     "BAD_SERVER_SALT_ID",
@@ -94,6 +137,15 @@ __all__ = [
     "RPC_RESULT_ID",
     "RPC_ERROR_ID",
     "MTProtoRPCError",
+    "FloodWaitRPCError",
+    "MigrateRPCError",
+    "SessionPasswordNeededError",
+    "AuthKeyInvalidError",
+    "ChatAdminRequiredError",
+    "UserPrivacyRestrictedError",
+    "MessageNotModifiedError",
+    "PeerFloodError",
+    "parse_rpc_error",
     "MTProtoSessionState",
     "MTProtoWire",
     "UpdateGapAction",
@@ -104,4 +156,19 @@ __all__ = [
     "BIG_FILE_THRESHOLD",
     "UploadedFile",
     "FileTransferManager",
+    "MTProtoMetrics",
+    "Priority",
+    "RedisPeerCache",
+    "RedisUpdateStateStore",
+    "UpdateStreamGateway",
+    "UpdateStreamWorker",
+    "serialize_update_event",
+    "deserialize_update_event",
+    "PrometheusExporter",
+    "OpenTelemetryBridge",
+    "SessionRecorder",
+    "ReplayAdapter",
+    "migrate_pyrogram_session",
+    "migrate_telethon_session",
+    "detect_and_migrate_session",
 ]
