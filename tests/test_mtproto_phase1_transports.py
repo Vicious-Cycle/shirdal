@@ -8,7 +8,30 @@ import hmac
 import struct
 import unittest
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+try:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+except Exception:
+    Cipher = algorithms = modes = None  # type: ignore[assignment]
+
+try:
+    import shircrypt as _shircrypt
+except ImportError:
+    _shircrypt = None
+
+
+def _make_ctr(key: bytes, iv: bytes):
+    if Cipher is not None:
+        return Cipher(algorithms.AES(key), modes.CTR(iv))
+    if _shircrypt is not None and hasattr(_shircrypt, "Ctr256Stream"):
+        class _StreamWrap:
+            def __init__(self, k: bytes, v: bytes):
+                self._k, self._v = k, v
+            def encryptor(self):
+                return _shircrypt.Ctr256Stream(self._k, self._v)
+            def decryptor(self):
+                return _shircrypt.Ctr256Stream(self._k, self._v)
+        return _StreamWrap(key, iv)
+    raise unittest.SkipTest("Neither cryptography nor shircrypt is installed")
 
 from shirdal.mtproto import (
     FakeTLSTransport,
@@ -119,8 +142,8 @@ class Phase1TransportTests(unittest.IsolatedAsyncioTestCase):
             init_rev = init[::-1]
             dec_key = hashlib.sha256(init[8:40] + secret_bytes).digest()
             enc_key = hashlib.sha256(init_rev[8:40] + secret_bytes).digest()
-            srv_dec = Cipher(algorithms.AES(dec_key), modes.CTR(init[40:56])).decryptor()
-            srv_enc = Cipher(algorithms.AES(enc_key), modes.CTR(init_rev[40:56])).encryptor()
+            srv_dec = _make_ctr(dec_key, init[40:56]).decryptor()
+            srv_enc = _make_ctr(enc_key, init_rev[40:56]).encryptor()
 
             dec_init = srv_dec.update(init)
             self.assertEqual(dec_init[56:60], b"\xee\xee\xee\xee")
@@ -176,8 +199,8 @@ class Phase1TransportTests(unittest.IsolatedAsyncioTestCase):
             init_rev = init[::-1]
             dec_key = hashlib.sha256(init[8:40] + key16).digest()
             enc_key = hashlib.sha256(init_rev[8:40] + key16).digest()
-            srv_dec = Cipher(algorithms.AES(dec_key), modes.CTR(init[40:56])).decryptor()
-            srv_enc = Cipher(algorithms.AES(enc_key), modes.CTR(init_rev[40:56])).encryptor()
+            srv_dec = _make_ctr(dec_key, init[40:56]).decryptor()
+            srv_enc = _make_ctr(enc_key, init_rev[40:56]).encryptor()
             srv_dec.update(init)
 
             # Read next AppData record with frame

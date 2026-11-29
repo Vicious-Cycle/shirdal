@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.1] - 2026-11-29
+
+### Fixed
+- Added `cryptography>=42.0.0` to `[project.optional-dependencies].dev` so CI installs test fixtures cleanly.
+- Guarded optional `cryptography` imports in `tests/test_mtproto_phase1_transports.py` and `tests/test_phase27_mtproto_crypto_auth.py` for minimal/Termux environments.
+
 ## [1.1.0] - 2026-11-29
 
 ### Changed

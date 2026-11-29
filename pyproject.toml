@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shirdal"
-version = "1.1.0"
+version = "1.1.1"
 description = "A fast, transport-agnostic, context-first Python framework for Telegram Bot API 10.5 and native MTProto 2.0."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -53,7 +53,7 @@ all = [
     "cryptography>=42.0.0",
     "shircrypt>=1.1.0",
 ]
-dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0", "ruff>=0.4.0", "mypy>=1.10.0"]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0", "ruff>=0.4.0", "mypy>=1.10.0", "cryptography>=42.0.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/shirdal"]

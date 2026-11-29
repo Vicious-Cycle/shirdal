@@ -65,7 +65,10 @@ class TestPhase27MTProtoCryptoAuth(unittest.TestCase):
         q_rsa = (1 << 1023) + 1221
         # Use a deterministic 2048-bit modulus with e=65537 where we know d?
         # Simpler: use cryptography's RSA key generator so n, e, d are 100% mathematically valid!
-        from cryptography.hazmat.primitives.asymmetric import rsa
+        try:
+            from cryptography.hazmat.primitives.asymmetric import rsa
+        except Exception as exc:
+            self.skipTest(f"cryptography unavailable: {exc}")
 
         priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         pub_nums = priv.public_key().public_numbers()
