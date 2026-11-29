@@ -237,6 +237,8 @@ class NativeMTProtoAdapter:
         rpc_timeout: float = 20.0,
         ping_interval: float = 30.0,
         auto_reconnect: bool = True,
+        proxy: str | dict[str, Any] | None = None,
+        skip_missed_updates: bool = False,
     ) -> None:
         self.api_id = int(api_id)
         self.api_hash = api_hash
@@ -254,6 +256,8 @@ class NativeMTProtoAdapter:
         self._ping_interval = float(ping_interval)
         self._auto_reconnect = auto_reconnect
         self._custom_host = host is not None
+        self.proxy = proxy
+        self.skip_missed_updates = bool(skip_missed_updates)
 
         loaded = MTProtoSessionState.load_sqlite(self.session_path) if self.session_path else None
         if loaded is not None:
@@ -295,6 +299,7 @@ class NativeMTProtoAdapter:
         self._chat_info: dict[int, tuple[str, str | None]] = {}
         self._media: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
         self._dialogs_loaded = False
+        self._all_dialogs_scanned = False
         self._bg: set[asyncio.Task[Any]] = set()
 
     # ------------------------------------------------------------ connection
@@ -308,6 +313,7 @@ class NativeMTProtoAdapter:
             on_auth_key=self._save_session if main else None,
             ping_interval=self._ping_interval if main else 0,
             reconnect=self._auto_reconnect,
+            proxy=self.proxy,
         )
 
     def _wrap_init(self, query: bytes) -> bytes:
@@ -561,7 +567,11 @@ class NativeMTProtoAdapter:
             self._save_auth()
 
     def _on_new_session(self) -> None:
-        if self._authorized and self.updates.pts:
+        if not self._authorized:
+            return
+        if self.skip_missed_updates:
+            self._spawn(self._fetch_state())
+        elif self.updates.pts:
             self._spawn(self.sync_updates_state())
 
     async def sync_updates_state(self) -> None:
@@ -604,9 +614,9 @@ class NativeMTProtoAdapter:
                     break
                 self._cache_entities(diff["users"], diff["chats"])
                 for msg in diff["new_messages"]:
-                    await self._emit_message(msg, EventType.NEW_MESSAGE)
+                    await self._emit_message(msg, EventType.NEW_MESSAGE, is_historical=True)
                 for upd in diff["other_updates"]:
-                    await self._handle_update(upd, check_pts=False)
+                    await self._handle_update(upd, check_pts=False, is_historical=True)
                 st = diff["state"] if kind == "updates.difference" else diff["intermediate_state"]
                 self.updates.pts, self.updates.qts = st["pts"], st["qts"]
                 self.updates.date, self.updates.seq = st["date"], st["seq"]
@@ -640,9 +650,9 @@ class NativeMTProtoAdapter:
                     return
                 self._cache_entities(diff["users"], diff["chats"])
                 for msg in diff["new_messages"]:
-                    await self._emit_message(msg, EventType.NEW_MESSAGE)
+                    await self._emit_message(msg, EventType.NEW_MESSAGE, is_historical=True)
                 for upd in diff["other_updates"]:
-                    await self._handle_update(upd, check_pts=False)
+                    await self._handle_update(upd, check_pts=False, is_historical=True)
                 pts = diff["pts"]
                 self.updates.channel_pts[channel_id] = pts
                 if diff.get("final"):
@@ -719,13 +729,20 @@ class NativeMTProtoAdapter:
             return False
         return res is UpdateGapAction.APPLIED
 
-    async def _handle_update(self, upd: dict[str, Any], *, check_pts: bool = True, emit: bool = True) -> None:
+    async def _handle_update(
+        self,
+        upd: dict[str, Any],
+        *,
+        check_pts: bool = True,
+        emit: bool = True,
+        is_historical: bool = False,
+    ) -> None:
         kind = upd.get("_")
         if kind in ("updateNewMessage", "updateEditMessage"):
             ok = self._apply_pts(upd["pts"], upd["pts_count"]) if check_pts else True
             if ok and emit:
                 et = EventType.NEW_MESSAGE if kind == "updateNewMessage" else EventType.EDIT_MESSAGE
-                await self._emit_message(upd["message"], et)
+                await self._emit_message(upd["message"], et, is_historical=is_historical)
         elif kind in ("updateNewChannelMessage", "updateEditChannelMessage"):
             msg = upd["message"]
             peer = msg.get("peer_id") or {}
@@ -733,32 +750,59 @@ class NativeMTProtoAdapter:
             ok = self._apply_pts(upd["pts"], upd["pts_count"], ch_id) if check_pts and ch_id else True
             if ok and emit:
                 et = EventType.NEW_MESSAGE if kind == "updateNewChannelMessage" else EventType.EDIT_MESSAGE
-                await self._emit_message(msg, et)
+                await self._emit_message(msg, et, is_historical=is_historical)
         elif kind == "updateDeleteMessages":
             if check_pts:
                 self._apply_pts(upd["pts"], upd["pts_count"])
             if emit:
-                await self._emit_delete(0, upd["messages"])
+                await self._emit_delete(0, upd["messages"], raw=upd, is_historical=is_historical)
         elif kind == "updateDeleteChannelMessages":
             ch_id = int(upd["channel_id"])
             if check_pts:
                 self._apply_pts(upd["pts"], upd["pts_count"], ch_id)
             if emit:
-                await self._emit_delete(-(_CHANNEL_OFFSET + ch_id), upd["messages"])
+                await self._emit_delete(
+                    -(_CHANNEL_OFFSET + ch_id), upd["messages"], raw=upd, is_historical=is_historical
+                )
         elif kind == "updateChannelTooLong":
             self._spawn(self._sync_channel(int(upd["channel_id"])))
         elif emit:
-            await self._queue.put(UpdateEvent(type=EventType.RAW, raw=upd))
+            await self._queue.put(UpdateEvent(type=EventType.RAW, raw=upd, is_historical=is_historical))
 
-    async def _emit_delete(self, chat_id: int, ids: list[int]) -> None:
-        for mid in ids:
-            ev = MessageEvent(id=int(mid), chat=ChatRef(id=chat_id), sender=None)
-            await self._queue.put(UpdateEvent(type=EventType.DELETE_MESSAGE, message=ev))
+    async def _emit_delete(
+        self,
+        chat_id: int,
+        ids: list[int],
+        *,
+        raw: dict[str, Any] | None = None,
+        is_historical: bool = False,
+    ) -> None:
+        del_list = [int(i) for i in ids]
+        for mid in del_list:
+            ev = MessageEvent(
+                id=mid,
+                chat=ChatRef(id=chat_id),
+                sender=None,
+                deleted_ids=del_list,
+                raw=raw,
+            )
+            await self._queue.put(
+                UpdateEvent(
+                    type=EventType.DELETE_MESSAGE,
+                    message=ev,
+                    raw=raw,
+                    is_historical=is_historical,
+                )
+            )
 
-    async def _emit_message(self, msg: dict[str, Any], et: EventType) -> None:
+    async def _emit_message(
+        self, msg: dict[str, Any], et: EventType, *, is_historical: bool = False
+    ) -> None:
         ev = self._to_message_event(msg)
         if ev is not None:
-            await self._queue.put(UpdateEvent(type=et, message=ev, raw=msg))
+            await self._queue.put(
+                UpdateEvent(type=et, message=ev, raw=msg, is_historical=is_historical)
+            )
 
     def _to_message_event(self, msg: dict[str, Any]) -> MessageEvent | None:
         if msg.get("_") != "message":
@@ -786,6 +830,16 @@ class NativeMTProtoAdapter:
             is_self=out or (sender_id == self.self_id and self.self_id != 0),
         )
         reply_to = msg.get("reply_to") or {}
+        reply_to_sender_id: int | None = None
+        reply_peer = reply_to.get("reply_to_peer_id")
+        if isinstance(reply_peer, dict) and "_" in reply_peer:
+            reply_to_sender_id = marked_id(reply_peer)
+        else:
+            reply_from = reply_to.get("reply_from")
+            if isinstance(reply_from, dict):
+                rf_peer = reply_from.get("from_id")
+                if isinstance(rf_peer, dict) and "_" in rf_peer:
+                    reply_to_sender_id = marked_id(rf_peer)
         media = msg.get("media")
         media_ref = self._media_ref(media) if media else None
         if media_ref is not None:
@@ -797,6 +851,7 @@ class NativeMTProtoAdapter:
             text=msg.get("message") or "",
             media=media_ref,
             reply_to_id=reply_to.get("reply_to_msg_id"),
+            reply_to_sender_id=reply_to_sender_id,
             is_outgoing=out or (self.self_id != 0 and chat_id == self.self_id and sender_id == self.self_id),
             date=datetime.fromtimestamp(int(msg.get("date") or time.time()), tz=UTC),
             raw=msg,
@@ -909,13 +964,15 @@ class NativeMTProtoAdapter:
         if rec is None:
             await self._load_dialogs()
             rec = self.peers.get(ptype, pid)
-        if rec is None:
+        if rec is None and not self._all_dialogs_scanned:
             tried = self.__dict__.setdefault("_deep_peer_tried", {})
             now = time.monotonic()
             if now - tried.get((ptype, pid), -1e9) > 300:
                 tried[(ptype, pid)] = now
                 try:
-                    await self._find_peer_in_dialogs(ptype, pid)
+                    found = await self._find_peer_in_dialogs(ptype, pid)
+                    if not found:
+                        self._all_dialogs_scanned = True
                 except FloodWaitError:
                     pass
                 rec = self.peers.get(ptype, pid)
@@ -1017,10 +1074,15 @@ class NativeMTProtoAdapter:
         *,
         reply_to: int | None = None,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        silent: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         peer = await self._input_peer(chat_id)
         plain, ents = self._text_and_entities(text, parse_mode)
         rid = random_long()
+        no_webpage = bool(disable_preview or kwargs.get("disable_web_page_preview"))
         res = await self.call(
             "messages.sendMessage",
             peer=peer,
@@ -1028,6 +1090,8 @@ class NativeMTProtoAdapter:
             message=plain,
             random_id=rid,
             entities=ents,
+            no_webpage=no_webpage or None,
+            silent=bool(silent) or None,
         )
         await self._absorb(res)
         mid = self._sent_message_id(res, rid) or 0
@@ -1040,11 +1104,20 @@ class NativeMTProtoAdapter:
         text: str,
         *,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         peer = await self._input_peer(chat_id)
         plain, ents = self._text_and_entities(text, parse_mode)
+        no_webpage = bool(disable_preview or kwargs.get("disable_web_page_preview"))
         res = await self.call(
-            "messages.editMessage", peer=peer, id=int(message_id), message=plain, entities=ents
+            "messages.editMessage",
+            peer=peer,
+            id=int(message_id),
+            message=plain,
+            entities=ents,
+            no_webpage=no_webpage or None,
         )
         await self._absorb(res)
         return self._local_event(chat_id, peer, int(message_id), plain, None)
@@ -1152,17 +1225,22 @@ class NativeMTProtoAdapter:
     # ------------------------------------------------------------------ media
     def _make_save_part(self) -> Any:
         async def _save_part(file_id: int, part: int, total: int, chunk: bytes, is_big: bool) -> bool:
-            if is_big:
-                await self.call(
-                    "upload.saveBigFilePart",
-                    file_id=file_id,
-                    file_part=part,
-                    file_total_parts=total,
-                    bytes=chunk,
-                )
-            else:
-                await self.call("upload.saveFilePart", file_id=file_id, file_part=part, bytes=chunk)
-            return True
+            for _attempt in range(5):
+                try:
+                    if is_big:
+                        await self.call(
+                            "upload.saveBigFilePart",
+                            file_id=file_id,
+                            file_part=part,
+                            file_total_parts=total,
+                            bytes=chunk,
+                        )
+                    else:
+                        await self.call("upload.saveFilePart", file_id=file_id, file_part=part, bytes=chunk)
+                    return True
+                except FloodWaitError as exc:
+                    await asyncio.sleep(exc.seconds + 1.0)
+            return False
 
         return _save_part
 
@@ -1193,7 +1271,7 @@ class NativeMTProtoAdapter:
     async def _upload_stream(
         self,
         stream: AsyncIterable[bytes],
-        total_size: int,
+        total_size: int | None,
         name: str,
         *,
         progress: Any = None,
@@ -1216,8 +1294,9 @@ class NativeMTProtoAdapter:
         duration: float = 0.0,
         width: int = 0,
         height: int = 0,
+        as_document: bool = False,
     ) -> dict[str, Any]:
-        if mime in ("image/jpeg", "image/png"):
+        if not as_document and mime in ("image/jpeg", "image/png"):
             return {"_": "inputMediaUploadedPhoto", "file": input_file}
         attrs: list[dict[str, Any]] = [{"_": "documentAttributeFilename", "file_name": name}]
         if mime.startswith("video/"):
@@ -1255,23 +1334,34 @@ class NativeMTProtoAdapter:
         input_file, name, mime = await self._upload(media, progress)
         plain, ents = self._text_and_entities(caption or "", parse_mode)
         rid = random_long()
-        res = await self.call(
-            "messages.sendMedia",
-            peer=peer,
-            reply_to={"_": "inputReplyToMessage", "reply_to_msg_id": reply_to} if reply_to else None,
-            media=self._input_media(
-                input_file,
-                name,
-                mime,
-                supports_streaming=supports_streaming,
-                duration=duration,
-                width=width,
-                height=height,
-            ),
-            message=plain,
-            random_id=rid,
-            entities=ents,
+        media_kw = dict(
+            supports_streaming=supports_streaming,
+            duration=duration,
+            width=width,
+            height=height,
         )
+        try:
+            res = await self.call(
+                "messages.sendMedia",
+                peer=peer,
+                reply_to={"_": "inputReplyToMessage", "reply_to_msg_id": reply_to} if reply_to else None,
+                media=self._input_media(input_file, name, mime, **media_kw),
+                message=plain,
+                random_id=rid,
+                entities=ents,
+            )
+        except RPCError as exc:
+            if "PHOTO_INVALID_DIMENSIONS" not in exc.message:
+                raise
+            res = await self.call(
+                "messages.sendMedia",
+                peer=peer,
+                reply_to={"_": "inputReplyToMessage", "reply_to_msg_id": reply_to} if reply_to else None,
+                media=self._input_media(input_file, name, mime, as_document=True, **media_kw),
+                message=plain,
+                random_id=rid,
+                entities=ents,
+            )
         await self._absorb(res)
         mid = self._sent_message_id(res, rid) or 0
         return self._local_event(chat_id, peer, mid, plain, reply_to)
@@ -1280,7 +1370,7 @@ class NativeMTProtoAdapter:
         self,
         chat_id: int | str,
         stream: AsyncIterable[bytes],
-        total_size: int,
+        total_size: int | None = None,
         *,
         file_name: str = "video.mp4",
         mime_type: str | None = None,
@@ -1300,23 +1390,34 @@ class NativeMTProtoAdapter:
         )
         plain, ents = self._text_and_entities(caption or "", parse_mode)
         rid = random_long()
-        res = await self.call(
-            "messages.sendMedia",
-            peer=peer,
-            reply_to={"_": "inputReplyToMessage", "reply_to_msg_id": reply_to} if reply_to else None,
-            media=self._input_media(
-                input_file,
-                name,
-                mime,
-                supports_streaming=supports_streaming,
-                duration=duration,
-                width=width,
-                height=height,
-            ),
-            message=plain,
-            random_id=rid,
-            entities=ents,
+        media_kw = dict(
+            supports_streaming=supports_streaming,
+            duration=duration,
+            width=width,
+            height=height,
         )
+        try:
+            res = await self.call(
+                "messages.sendMedia",
+                peer=peer,
+                reply_to={"_": "inputReplyToMessage", "reply_to_msg_id": reply_to} if reply_to else None,
+                media=self._input_media(input_file, name, mime, **media_kw),
+                message=plain,
+                random_id=rid,
+                entities=ents,
+            )
+        except RPCError as exc:
+            if "PHOTO_INVALID_DIMENSIONS" not in exc.message:
+                raise
+            res = await self.call(
+                "messages.sendMedia",
+                peer=peer,
+                reply_to={"_": "inputReplyToMessage", "reply_to_msg_id": reply_to} if reply_to else None,
+                media=self._input_media(input_file, name, mime, as_document=True, **media_kw),
+                message=plain,
+                random_id=rid,
+                entities=ents,
+            )
         await self._absorb(res)
         mid = self._sent_message_id(res, rid) or 0
         return self._local_event(chat_id, peer, mid, plain, reply_to)
@@ -1364,10 +1465,10 @@ class NativeMTProtoAdapter:
     @staticmethod
     def _media_ref(media: dict[str, Any]) -> MediaRef | None:
         kind = media.get("_")
-        if kind == "messageMediaPhoto" and media.get("photo", {}).get("_") == "photo":
+        if kind == "messageMediaPhoto" and (media.get("photo") or {}).get("_") == "photo":
             p = media["photo"]
             return MediaRef(media_type="photo", file_id=f"photo:{p['id']}", mime_type="image/jpeg")
-        if kind == "messageMediaDocument" and media.get("document", {}).get("_") == "document":
+        if kind == "messageMediaDocument" and (media.get("document") or {}).get("_") == "document":
             d = media["document"]
             mtype, fname = "document", None
             for a in d.get("attributes", []):
@@ -1414,11 +1515,19 @@ class NativeMTProtoAdapter:
     @staticmethod
     def _file_location(media: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
         if media.get("_") == "messageMediaPhoto":
-            p = media["photo"]
+            p = media.get("photo")
+            if not isinstance(p, dict) or p.get("_") != "photo":
+                raise AdapterError("Photo is unavailable or expired.")
             sizes = [s for s in p.get("sizes", []) if s.get("_") in ("photoSize", "photoSizeProgressive")]
             if not sizes:
                 raise AdapterError("Photo has no downloadable sizes.")
-            best = max(sizes, key=lambda s: s.get("size") or max(s.get("sizes") or [0]))
+            best = max(
+                sizes,
+                key=lambda s: (
+                    int(s.get("w") or 0) * int(s.get("h") or 0),
+                    s.get("size") or max(s.get("sizes") or [0]),
+                ),
+            )
             size = best.get("size") or max(best.get("sizes") or [0])
             loc = {
                 "_": "inputPhotoFileLocation",
@@ -1429,7 +1538,9 @@ class NativeMTProtoAdapter:
             }
             return loc, int(p["dc_id"]), int(size)
         if media.get("_") == "messageMediaDocument":
-            d = media["document"]
+            d = media.get("document")
+            if not isinstance(d, dict) or d.get("_") != "document":
+                raise AdapterError("Document is unavailable or expired.")
             loc = {
                 "_": "inputDocumentFileLocation",
                 "id": d["id"],
@@ -1444,12 +1555,26 @@ class NativeMTProtoAdapter:
         if dc_id == self.state.dc_id or self._custom_host:
             return None
         sender = self._file_senders.get(dc_id)
-        if sender is not None:
+        if sender is not None and sender.is_connected:
             return sender
+        if sender is not None:
+            try:
+                await sender.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            self._file_senders.pop(dc_id, None)
         host, port = TELEGRAM_DCS[dc_id]
         sender = self._make_sender(MTProtoSessionState(dc_id=dc_id, host=host, port=port), main=False)
         await sender.connect()
-        exported = await self.call("auth.exportAuthorization", dc_id=dc_id)
+        for _attempt in range(5):
+            try:
+                exported = await self.call("auth.exportAuthorization", dc_id=dc_id)
+                break
+            except FloodWaitError as exc:
+                await asyncio.sleep(exc.seconds + 1.0)
+        else:
+            await sender.disconnect()
+            raise AdapterError(f"auth.exportAuthorization failed after retries for DC {dc_id}")
         await self.invoke_raw(
             self.schema.serialize(
                 "auth.importAuthorization", {"id": exported["id"], "bytes": exported["bytes"]}
@@ -1483,6 +1608,9 @@ class NativeMTProtoAdapter:
             )
             try:
                 raw = await self.invoke_raw(payload, _sender=sender)
+            except FloodWaitError as exc:
+                await asyncio.sleep(exc.seconds + 1.0)
+                continue
             except RPCError as exc:
                 m = _MIGRATE_RE.search(exc.message)
                 if m and m.group(1) == "FILE":

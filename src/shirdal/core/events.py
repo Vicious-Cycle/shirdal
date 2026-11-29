@@ -56,6 +56,8 @@ class MessageEvent:
     text: str = ""
     media: MediaRef | None = None
     reply_to_id: int | None = None
+    reply_to_sender_id: int | None = None
+    deleted_ids: list[int] | None = None
     is_outgoing: bool = False
     date: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     callback_id: str | None = None
@@ -71,3 +73,4 @@ class UpdateEvent:
     type: EventType
     message: MessageEvent | None = None
     raw: Any = None
+    is_historical: bool = False

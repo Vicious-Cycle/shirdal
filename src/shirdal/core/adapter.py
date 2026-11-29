@@ -72,6 +72,10 @@ class TransportAdapter(Protocol):
         *,
         reply_to: int | None = None,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        silent: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent: ...
 
     async def edit_message(
@@ -81,6 +85,9 @@ class TransportAdapter(Protocol):
         text: str,
         *,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent: ...
 
     async def delete_messages(

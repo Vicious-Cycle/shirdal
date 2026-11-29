@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.26] - 2026-11-29
+
+### Fixed
+- **Native MTProto downloads:** added `FloodWaitError` retry handling in `download_media` and `auth.exportAuthorization` without resetting `offset`, checked `sender.is_connected` in `_file_sender`, guarded against `photo=None`/`document=None` in `_file_location` & `_media_ref`, and selected best photo size by resolution (`w * h`).
+- **Native MTProto uploads & streaming:** added `FloodWaitError` retry in `_make_save_part`, automatic fallback to `inputMediaUploadedDocument` on `PHOTO_INVALID_DIMENSIONS`, and support for `total_size=None` in `send_stream`/`upload_stream`.
+- **Adapter signature compatibility:** unified `send_message` and `edit_message` on `NativeMTProtoAdapter` and `TransportAdapter` to accept `disable_preview`, `silent`, `reply_markup`, and `**kwargs`.
+- **Update & peer handling:** populated `deleted_ids` and `raw` in `_emit_delete`, extracted `reply_to_sender_id` when present, prevented repeated full-dialog scans in `_input_peer`, and added `skip_missed_updates` + `UpdateEvent.is_historical`.
+- **Transport:** added `uvloop` fallback for `happy_eyeballs_delay` and zero-dependency SOCKS5 / HTTP CONNECT `proxy=` support in `TCPAbridgedTransport` and `NativeMTProtoAdapter`.
+- **Docs:** corrected `README.md` dependency note to reflect `cryptography` requirement.
+
 ## [1.0.16] - 2026-11-27
 
 ### Fixed

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import os
 import struct
+import tempfile
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,7 +90,7 @@ class FileTransferManager:
     async def upload_stream(
         self,
         stream: AsyncIterable[bytes],
-        total_size: int,
+        total_size: int | None,
         name: str,
         save_part_fn: Callable[[int, int, int, bytes, bool], Awaitable[bool]],
         *,
@@ -101,6 +102,43 @@ class FileTransferManager:
         Only ``workers`` chunks are buffered in RAM at any moment thanks to
         semaphore-based backpressure on the stream consumer.
         """
+        if total_size is None:
+            buf = bytearray()
+            tmp: tempfile.SpooledTemporaryFile[bytes] | None = None
+            measured = 0
+            try:
+                async for raw in stream:
+                    if not raw:
+                        continue
+                    measured += len(raw)
+                    if tmp is None and measured <= big_threshold:
+                        buf.extend(raw)
+                    else:
+                        if tmp is None:
+                            tmp = tempfile.SpooledTemporaryFile(max_size=big_threshold)
+                            tmp.write(buf)
+                            buf.clear()
+                        tmp.write(raw)
+                if tmp is None:
+                    return await self.upload_bytes(
+                        bytes(buf), name, save_part_fn, progress=progress, big_threshold=big_threshold
+                    )
+                tmp.seek(0)
+
+                async def _spool_iter() -> AsyncIterator[bytes]:
+                    while True:
+                        chunk = tmp.read(self.chunk_size)
+                        if not chunk:
+                            break
+                        yield chunk
+
+                return await self.upload_stream(
+                    _spool_iter(), measured, name, save_part_fn, progress=progress, big_threshold=big_threshold
+                )
+            finally:
+                if tmp is not None:
+                    tmp.close()
+
         if total_size < 0:
             raise ValueError("total_size must be non-negative.")
 

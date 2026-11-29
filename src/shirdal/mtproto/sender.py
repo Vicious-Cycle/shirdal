@@ -14,6 +14,7 @@ import struct
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from shirdal.mtproto.auth import HandshakeSession, RSAPublicKey
 from shirdal.mtproto.crypto import MTProtoCryptoError
@@ -80,6 +81,7 @@ class MTProtoSender:
         ping_interval: float = 30.0,
         reconnect: bool = True,
         transport_timeout: float = 15.0,
+        proxy: Any = None,
     ) -> None:
         self.state = state
         self.wire = MTProtoWire(state)
@@ -91,7 +93,8 @@ class MTProtoSender:
         self.ping_interval = ping_interval
         self.reconnect_enabled = reconnect
         self.transport_timeout = transport_timeout
-        self.transport = TCPAbridgedTransport(state.host, state.port, timeout=transport_timeout)
+        self.proxy = proxy
+        self.transport = TCPAbridgedTransport(state.host, state.port, timeout=transport_timeout, proxy=proxy)
 
         self._pending: dict[int, _Request] = {}
         self._inited = False
@@ -118,7 +121,7 @@ class MTProtoSender:
 
     async def _open(self) -> None:
         self.transport = TCPAbridgedTransport(
-            self.state.host, self.state.port, timeout=self.transport_timeout
+            self.state.host, self.state.port, timeout=self.transport_timeout, proxy=self.proxy
         )
         await self.transport.connect()
         if self.state.auth_key is None:
