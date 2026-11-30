@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.1.3] - 2026-11-30
+
+### Changed
+- **Packaging:** Made `shircrypt` dependency conditional (`sys_platform != 'android'`) so `pip install shirdal` installs cleanly on Termux/Android without Rust build failures.
+
 ## [1.1.2] - 2026-11-30
 
 ### Added
