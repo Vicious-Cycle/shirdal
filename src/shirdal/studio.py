@@ -302,7 +302,10 @@ class ShirdalStudio:
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
+            except Exception:
+                pass
             self._server = None
 
     def _read_static(self, rel_path: str) -> tuple[str, bytes] | None:
@@ -413,3 +416,7 @@ class ShirdalStudio:
             await writer.drain()
         finally:
             writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass

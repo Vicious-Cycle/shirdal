@@ -320,17 +320,17 @@ def _is_prime_u64(n: int) -> bool:
 
 def factorize_pq(pq: int) -> tuple[int, int]:
     """Factorize a 64-bit semiprime pq into (p, q) with p <= q using Pollard's rho."""
-    if _use_shircrypt() and hasattr(_shircrypt, "factorize_pq") and 1 < pq < (1 << 64):
-        try:
-            return _shircrypt.factorize_pq(pq)
-        except ValueError as exc:
-            raise MTProtoCryptoError(str(exc)) from exc
     if pq <= 1:
         raise MTProtoCryptoError(f"Invalid pq: {pq}")
     if pq % 2 == 0:
         return (2, pq // 2) if 2 <= pq // 2 else (pq // 2, 2)
     if _is_prime_u64(pq):
         raise MTProtoCryptoError(f"Invalid pq (prime, not composite): {pq}")
+    if _use_shircrypt() and hasattr(_shircrypt, "factorize_pq") and 1 < pq < (1 << 64):
+        try:
+            return _shircrypt.factorize_pq(pq)
+        except ValueError as exc:
+            raise MTProtoCryptoError(str(exc)) from exc
 
     rng = random.Random(0x5348495244414C)
     while True:

@@ -38,7 +38,7 @@ async def _http_req(port: int, method: str, path: str, body: dict[str, Any] | No
     ).encode("ascii") + raw_body
     writer.write(req)
     await writer.drain()
-    resp = await reader.read()
+    resp = await asyncio.wait_for(reader.read(), timeout=5.0)
     writer.close()
     head, _, payload = resp.partition(b"\r\n\r\n")
     status = int(head.split(b" ")[1])
