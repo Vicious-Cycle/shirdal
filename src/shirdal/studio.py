@@ -5,19 +5,45 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
+from pathlib import Path
 from typing import Any
 
 from shirdal.core.events import ChatRef, EventType, MessageEvent, UpdateEvent, UserRef
 from shirdal.mtproto.observability import PrometheusExporter
 from shirdal.mtproto.sender import MTProtoMetrics
 
+_UI_DIR = Path(__file__).resolve().parent / "studio_ui"
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+}
+_TG_MAX_TEXT = 4096
+
 
 class _StudioCaptureAdapter:
-    """In-memory adapter capturing outbound bot responses for Shirdal Studio simulation."""
+    """In-memory adapter capturing outbound bot responses with Telegram-faithful validation."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        studio: ShirdalStudio,
+        *,
+        chat_type: str = "private",
+    ) -> None:
+        self._studio = studio
+        self._chat_type = chat_type
         self.outputs: list[dict[str, Any]] = []
-        self._msg_seq = 1000
+        self._sealed = False
+
+    def _emit(self, item: dict[str, Any]) -> None:
+        if self._sealed:
+            self._studio._async_outputs.append(item)
+        else:
+            self.outputs.append(item)
+
+    def _next_id(self) -> int:
+        self._studio._msg_seq += 1
+        return self._studio._msg_seq
 
     async def send_message(
         self,
@@ -28,17 +54,33 @@ class _StudioCaptureAdapter:
         parse_mode: str | None = "html",
         **kwargs: Any,
     ) -> MessageEvent:
-        self._msg_seq += 1
-        self.outputs.append(
+        cid = int(chat_id)
+        if len(text) > _TG_MAX_TEXT:
+            self._studio.metrics.rpc_errors += 1
+            self._emit(
+                {
+                    "action": "telegram_warning",
+                    "code": "MESSAGE_TOO_LONG",
+                    "text": f"Telegram API: MESSAGE_TOO_LONG ({len(text)} > {_TG_MAX_TEXT} chars)",
+                }
+            )
+            text = text[:_TG_MAX_TEXT]
+
+        mid = self._next_id()
+        markup = kwargs.get("reply_markup")
+        self._studio._message_state[(cid, mid)] = (text, json.dumps(markup, sort_keys=True, default=str))
+        self._studio.metrics.rpc_total += 1
+        self._emit(
             {
                 "action": "send_message",
-                "message_id": self._msg_seq,
-                "chat_id": int(chat_id),
+                "message_id": mid,
+                "chat_id": cid,
+                "reply_to": reply_to,
                 "text": text,
-                "reply_markup": kwargs.get("reply_markup"),
+                "reply_markup": markup,
             }
         )
-        return MessageEvent(id=self._msg_seq, chat=ChatRef(id=int(chat_id), type="private"), sender=None, text=text)
+        return MessageEvent(id=mid, chat=ChatRef(id=cid, type=self._chat_type), sender=None, text=text)
 
     async def edit_message(
         self,
@@ -49,19 +91,51 @@ class _StudioCaptureAdapter:
         parse_mode: str | None = "html",
         **kwargs: Any,
     ) -> MessageEvent:
-        self.outputs.append(
+        cid = int(chat_id)
+        mid = int(message_id)
+        if len(text) > _TG_MAX_TEXT:
+            self._studio.metrics.rpc_errors += 1
+            self._emit(
+                {
+                    "action": "telegram_warning",
+                    "code": "MESSAGE_TOO_LONG",
+                    "text": f"Telegram API: MESSAGE_TOO_LONG ({len(text)} > {_TG_MAX_TEXT} chars)",
+                }
+            )
+            text = text[:_TG_MAX_TEXT]
+
+        markup = kwargs.get("reply_markup")
+        new_state = (text, json.dumps(markup, sort_keys=True, default=str))
+        if self._studio._message_state.get((cid, mid)) == new_state:
+            self._studio.metrics.rpc_errors += 1
+            self._emit(
+                {
+                    "action": "telegram_warning",
+                    "code": "MESSAGE_NOT_MODIFIED",
+                    "text": f"Telegram API: MESSAGE_NOT_MODIFIED on #{mid}",
+                }
+            )
+        else:
+            self._studio._message_state[(cid, mid)] = new_state
+
+        self._studio.metrics.rpc_total += 1
+        self._emit(
             {
                 "action": "edit_message",
-                "message_id": int(message_id),
-                "chat_id": int(chat_id),
+                "message_id": mid,
+                "chat_id": cid,
                 "text": text,
-                "reply_markup": kwargs.get("reply_markup"),
+                "reply_markup": markup,
             }
         )
-        return MessageEvent(id=int(message_id), chat=ChatRef(id=int(chat_id), type="private"), sender=None, text=text)
+        return MessageEvent(id=mid, chat=ChatRef(id=cid, type=self._chat_type), sender=None, text=text)
 
     async def delete_messages(self, chat_id: int | str, message_ids: list[int], *, revoke: bool = True) -> int:
-        self.outputs.append({"action": "delete_messages", "chat_id": int(chat_id), "message_ids": list(message_ids)})
+        cid = int(chat_id)
+        for mid in message_ids:
+            self._studio._message_state.pop((cid, int(mid)), None)
+        self._studio.metrics.rpc_total += 1
+        self._emit({"action": "delete_messages", "chat_id": cid, "message_ids": list(message_ids)})
         return len(message_ids)
 
     async def answer_callback(
@@ -73,122 +147,50 @@ class _StudioCaptureAdapter:
         url: str | None = None,
         cache_time: int | None = None,
     ) -> None:
-        self.outputs.append(
+        self._studio.metrics.rpc_total += 1
+        self._emit(
             {"action": "answer_callback", "callback_id": callback_id, "text": text, "show_alert": show_alert}
         )
 
+    async def send_photo(self, chat_id: int | str, photo: Any, *, caption: str = "", **kwargs: Any) -> MessageEvent:
+        return await self._capture_media(chat_id, "photo", str(photo), caption, **kwargs)
 
-_STUDIO_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Shirdal Studio</title>
-<style>
-  :root { --bg:#0b1020; --panel:#121931; --ink:#e2e8f0; --mute:#94a3b8; --acc:#14b8a6; --line:#1e293b; }
-  * { box-sizing: border-box; }
-  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--ink); }
-  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; }
-  header h1 { margin:0; font-size:18px; letter-spacing:-0.01em; }
-  .badge { font-family:monospace; font-size:12px; color:var(--acc); border:1px solid var(--acc); padding:3px 8px; border-radius:999px; }
-  main { display:grid; grid-template-columns: 1.2fr 1fr; gap:16px; padding:20px 24px; max-width:1300px; margin:0 auto; }
-  @media (max-width:900px){ main { grid-template-columns:1fr; } }
-  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
-  h2 { margin:0 0 12px; font-size:15px; color:var(--mute); text-transform:uppercase; letter-spacing:0.05em; }
-  .chat-log { height:340px; overflow-y:auto; border:1px solid var(--line); border-radius:8px; padding:12px; background:#090d1a; margin-bottom:12px; }
-  .msg { margin-bottom:10px; padding:8px 12px; border-radius:8px; max-width:85%; font-size:14px; line-height:1.5; }
-  .msg.user { background:#1e293b; margin-left:auto; }
-  .msg.bot { background:#0f2e2e; border:1px solid #134e4a; }
-  .kb { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
-  .kb button { background:#134e4a; color:#ecfeff; border:1px solid #0d9488; padding:5px 10px; border-radius:6px; cursor:pointer; font-size:12px; }
-  .form-row { display:flex; gap:8px; }
-  input { background:#090d1a; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font-size:14px; }
-  input.grow { flex:1; }
-  button.send { background:var(--acc); color:#042f2e; font-weight:700; border:none; border-radius:6px; padding:8px 16px; cursor:pointer; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); }
-  th { color:var(--mute); font-weight:600; }
-  code { font-family:monospace; color:#38bdf8; }
-</style>
-</head>
-<body>
-<header>
-  <h1>Shirdal Studio</h1>
-  <span class="badge" id="status">LIVE</span>
-</header>
-<main>
-  <section>
-    <h2>Interactive Chat Simulator</h2>
-    <div class="chat-log" id="log"></div>
-    <div class="form-row">
-      <input id="chatId" type="number" value="1001" style="width:90px" title="Chat ID" />
-      <input id="userId" type="number" value="1001" style="width:90px" title="User ID" />
-      <input id="text" class="grow" placeholder="Type /start or message..." />
-      <button class="send" onclick="sendMsg()">Send</button>
-    </div>
-  </section>
-  <section>
-    <h2>Registered Routes & Metrics</h2>
-    <div id="metrics" style="font-family:monospace;font-size:13px;margin-bottom:12px;color:#5eead4;"></div>
-    <table>
-      <thead><tr><th>Event</th><th>Filter</th><th>Handler</th></tr></thead>
-      <tbody id="routes"></tbody>
-    </table>
-  </section>
-</main>
-<script>
-const log = document.getElementById('log');
-function addBubble(cls, text, markup) {
-  const d = document.createElement('div');
-  d.className = 'msg ' + cls;
-  d.textContent = text || '';
-  if (markup && markup.inline_keyboard) {
-    markup.inline_keyboard.forEach(row => {
-      const r = document.createElement('div');
-      r.className = 'kb';
-      row.forEach(b => {
-        const btn = document.createElement('button');
-        btn.textContent = b.text;
-        if (b.callback_data) btn.onclick = () => sendCallback(b.callback_data, b.text);
-        r.appendChild(btn);
-      });
-      d.appendChild(r);
-    });
-  }
-  log.appendChild(d);
-  log.scrollTop = log.scrollHeight;
-}
-async function simulate(payload) {
-  const res = await fetch('/api/simulate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
-  const data = await res.json();
-  (data.outputs || []).forEach(o => {
-    if (o.action === 'send_message' || o.action === 'edit_message') addBubble('bot', '['+o.action+'] ' + o.text, o.reply_markup);
-    else if (o.action === 'answer_callback' && o.text) addBubble('bot', '(toast) ' + o.text);
-  });
-  refreshMeta();
-}
-function sendMsg() {
-  const t = document.getElementById('text').value;
-  if (!t) return;
-  addBubble('user', t);
-  document.getElementById('text').value = '';
-  simulate({chat_id:+chatId.value, user_id:+userId.value, text:t});
-}
-function sendCallback(cb, label) {
-  addBubble('user', '[click] ' + label);
-  simulate({chat_id:+chatId.value, user_id:+userId.value, callback_data:cb});
-}
-async function refreshMeta() {
-  const r = await (await fetch('/api/routes')).json();
-  document.getElementById('routes').innerHTML = r.routes.map(x => `<tr><td><code>${x.event_type}</code></td><td><code>${x.filter}</code></td><td><code>${x.handler}</code></td></tr>`).join('');
-  const m = await (await fetch('/api/metrics')).json();
-  document.getElementById('metrics').textContent = `RPC: ${m.rpc_total} | Errors: ${m.rpc_errors} | Backend: ${m.crypto_backend}`;
-}
-refreshMeta();
-</script>
-</body>
-</html>
-"""
+    async def send_document(self, chat_id: int | str, document: Any, *, caption: str = "", **kwargs: Any) -> MessageEvent:
+        return await self._capture_media(chat_id, "document", str(document), caption, **kwargs)
+
+    async def send_video(self, chat_id: int | str, video: Any, *, caption: str = "", **kwargs: Any) -> MessageEvent:
+        return await self._capture_media(chat_id, "video", str(video), caption, **kwargs)
+
+    async def send_voice(self, chat_id: int | str, voice: Any, *, caption: str = "", **kwargs: Any) -> MessageEvent:
+        return await self._capture_media(chat_id, "voice", str(voice), caption, **kwargs)
+
+    async def send_chat_action(self, chat_id: int | str, action: str) -> bool:
+        self._emit({"action": "chat_action", "chat_id": int(chat_id), "chat_action": action})
+        return True
+
+    async def _capture_media(
+        self,
+        chat_id: int | str,
+        media_type: str,
+        media_name: str,
+        caption: str,
+        **kwargs: Any,
+    ) -> MessageEvent:
+        cid = int(chat_id)
+        mid = self._next_id()
+        self._studio.metrics.rpc_total += 1
+        self._emit(
+            {
+                "action": "send_media",
+                "message_id": mid,
+                "chat_id": cid,
+                "media_type": media_type,
+                "media_name": Path(media_name).name if media_name else media_type,
+                "text": caption,
+                "reply_markup": kwargs.get("reply_markup"),
+            }
+        )
+        return MessageEvent(id=mid, chat=ChatRef(id=cid, type=self._chat_type), sender=None, text=caption)
 
 
 class ShirdalStudio:
@@ -209,6 +211,9 @@ class ShirdalStudio:
         self.history: deque[dict[str, Any]] = deque(maxlen=200)
         self._prom = PrometheusExporter()
         self._server: asyncio.AbstractServer | None = None
+        self._msg_seq = 1000
+        self._message_state: dict[tuple[int, int], tuple[str, str]] = {}
+        self._async_outputs: deque[dict[str, Any]] = deque(maxlen=200)
 
     def get_routes(self) -> list[dict[str, str]]:
         routes = []
@@ -225,23 +230,32 @@ class ShirdalStudio:
             )
         return routes
 
+    def pop_async_outputs(self) -> list[dict[str, Any]]:
+        items = list(self._async_outputs)
+        self._async_outputs.clear()
+        return items
+
     async def simulate(
         self,
         *,
         chat_id: int = 1001,
         user_id: int = 1001,
+        chat_type: str = "private",
+        is_outgoing: bool = False,
         text: str = "",
         callback_data: str | None = None,
         message_id: int = 1,
+        reply_to_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        adapter = _StudioCaptureAdapter()
+        adapter = _StudioCaptureAdapter(self, chat_type=chat_type)
         if callback_data is not None:
             ev = UpdateEvent(
                 type=EventType.CALLBACK_QUERY,
                 message=MessageEvent(
                     id=int(message_id),
-                    chat=ChatRef(id=int(chat_id), type="private"),
+                    chat=ChatRef(id=int(chat_id), type=chat_type),
                     sender=UserRef(id=int(user_id), first_name="StudioUser"),
+                    is_outgoing=bool(is_outgoing),
                     callback_id="studio_cb",
                     callback_data=callback_data,
                 ),
@@ -251,15 +265,32 @@ class ShirdalStudio:
                 type=EventType.NEW_MESSAGE,
                 message=MessageEvent(
                     id=int(message_id),
-                    chat=ChatRef(id=int(chat_id), type="private"),
+                    chat=ChatRef(id=int(chat_id), type=chat_type),
                     sender=UserRef(id=int(user_id), first_name="StudioUser"),
+                    is_outgoing=bool(is_outgoing),
+                    reply_to_id=int(reply_to_id) if reply_to_id is not None else None,
                     text=text,
                 ),
             )
         await self.dispatcher.dispatch(ev, adapter)
-        if getattr(self.dispatcher, "_task_pool", None):
-            await asyncio.gather(*list(self.dispatcher._task_pool), return_exceptions=True)
-        self.history.append({"input": {"chat_id": chat_id, "text": text, "callback_data": callback_data}, "outputs": adapter.outputs})
+        # Allow immediate background coroutines to run, then seal so delayed tasks (like auto_delete)
+        # stream asynchronously via /api/poll without blocking /api/simulate.
+        await asyncio.sleep(0)
+        adapter._sealed = True
+        self.history.append(
+            {
+                "input": {
+                    "chat_id": chat_id,
+                    "user_id": user_id,
+                    "chat_type": chat_type,
+                    "is_outgoing": is_outgoing,
+                    "text": text,
+                    "callback_data": callback_data,
+                    "reply_to_id": reply_to_id,
+                },
+                "outputs": adapter.outputs,
+            }
+        )
         return adapter.outputs
 
     async def start(self) -> int:
@@ -274,6 +305,13 @@ class ShirdalStudio:
             await self._server.wait_closed()
             self._server = None
 
+    def _read_static(self, rel_path: str) -> tuple[str, bytes] | None:
+        target = (_UI_DIR / rel_path).resolve()
+        if not target.is_file() or _UI_DIR.resolve() not in target.parents:
+            return None
+        ctype = _CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        return ctype, target.read_bytes()
+
     async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             raw_hdr = await reader.readuntil(b"\r\n\r\n")
@@ -286,7 +324,8 @@ class ShirdalStudio:
         if not lines or " " not in lines[0]:
             writer.close()
             return
-        method, path, *_ = lines[0].split(" ")
+        method, raw_path, *_ = lines[0].split(" ")
+        path = raw_path.split("?", 1)[0]
         content_len = 0
         for line in lines[1:]:
             if line.lower().startswith("content-length:"):
@@ -298,12 +337,25 @@ class ShirdalStudio:
         resp_body: bytes
 
         if method == "GET" and path == "/":
-            ctype = "text/html; charset=utf-8"
-            resp_body = _STUDIO_HTML.encode("utf-8")
+            asset = self._read_static("index.html")
+            if asset is not None:
+                ctype, resp_body = asset
+            else:
+                status = "404 Not Found"
+                resp_body = b"Studio UI not found"
+        elif method == "GET" and path.startswith("/studio_ui/"):
+            asset = self._read_static(path.removeprefix("/studio_ui/"))
+            if asset is not None:
+                ctype, resp_body = asset
+            else:
+                status = "404 Not Found"
+                resp_body = b"Asset not found"
         elif method == "GET" and path == "/api/routes":
             resp_body = json.dumps({"routes": self.get_routes()}, ensure_ascii=False).encode("utf-8")
         elif method == "GET" and path == "/api/metrics":
             resp_body = json.dumps(self.metrics.snapshot(), ensure_ascii=False).encode("utf-8")
+        elif method == "GET" and path == "/api/poll":
+            resp_body = json.dumps({"outputs": self.pop_async_outputs()}, ensure_ascii=False).encode("utf-8")
         elif method == "GET" and path == "/metrics":
             ctype = "text/plain; version=0.0.4; charset=utf-8"
             resp_body = self._prom.render(self.metrics).encode("utf-8")
@@ -312,9 +364,12 @@ class ShirdalStudio:
             outputs = await self.simulate(
                 chat_id=int(req.get("chat_id", 1001)),
                 user_id=int(req.get("user_id", 1001)),
+                chat_type=str(req.get("chat_type", "private")),
+                is_outgoing=bool(req.get("is_outgoing", False)),
                 text=str(req.get("text", "")),
                 callback_data=req.get("callback_data"),
                 message_id=int(req.get("message_id", 1)),
+                reply_to_id=req.get("reply_to_id"),
             )
             resp_body = json.dumps({"outputs": outputs}, ensure_ascii=False).encode("utf-8")
         else:

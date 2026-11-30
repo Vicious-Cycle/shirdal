@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Shirdal Studio</title>
+  <link rel="stylesheet" href="/studio_ui/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">S</div>
+        <div class="brand-text">
+          <h1>Shirdal <span class="brand-sub">Studio</span></h1>
+          <span class="subtitle">Local Bot Simulator &amp; Inspector</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="mobile-tabs" role="tablist" aria-label="Studio views">
+          <button type="button" class="tab-btn active" data-tab="chat" role="tab" aria-selected="true">Chat</button>
+          <button type="button" class="tab-btn" data-tab="inspector" role="tab" aria-selected="false">
+            Inspector <span class="tab-count" id="routeCountBadge">0</span>
+          </button>
+        </div>
+        <button type="button" class="icon-btn" id="clearChatBtn" title="Clear chat">Clear</button>
+        <span class="live-badge" id="statusBadge"><span class="dot"></span>LIVE</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Chat Simulator Panel -->
+      <section class="panel chat-panel active" id="chatPanel" aria-label="Interactive Chat Simulator">
+        <div class="context-bar">
+          <div class="ctx-field">
+            <label for="chatId">Chat ID</label>
+            <input id="chatId" type="number" value="1001" />
+          </div>
+          <div class="ctx-field">
+            <label for="userId">User ID</label>
+            <input id="userId" type="number" value="1001" />
+          </div>
+          <div class="ctx-field">
+            <label for="chatType">Type</label>
+            <select id="chatType">
+              <option value="private" selected>Private</option>
+              <option value="group">Group</option>
+              <option value="supergroup">Supergroup</option>
+            </select>
+          </div>
+          <div class="ctx-field">
+            <label for="simMode">Mode</label>
+            <select id="simMode">
+              <option value="incoming" selected>Bot (Incoming)</option>
+              <option value="outgoing">SelfBot (Outgoing)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="chat-log" id="chatLog" aria-live="polite">
+          <div class="empty-state" id="emptyState">
+            <div class="empty-badge">Shirdal Simulator Ready</div>
+            <p>Send a bot command like <code>/start</code> or switch <b>Mode</b> to <b>SelfBot (Outgoing)</b> to test commands like <code>.ping</code>.</p>
+          </div>
+        </div>
+
+        <div class="quick-commands" id="quickCommands"></div>
+
+        <form class="composer" id="composerForm" autocomplete="off">
+          <input
+            id="msgInput"
+            type="text"
+            dir="auto"
+            placeholder="Message or command..."
+            aria-label="Message text"
+          />
+          <button type="submit" class="send-btn" id="sendBtn">
+            <span>Send</span>
+          </button>
+        </form>
+      </section>
+
+      <!-- Inspector Panel -->
+      <section class="panel inspector-panel" id="inspectorPanel" aria-label="Registered Routes and Metrics">
+        <div class="inspector-header">
+          <h2>Inspector</h2>
+          <button type="button" class="icon-btn" id="refreshMetaBtn" title="Refresh routes &amp; metrics">Refresh</button>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">RPC Total</span>
+            <strong class="kpi-value" id="kpiRpc">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Errors</span>
+            <strong class="kpi-value kpi-err" id="kpiErrors">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Routes</span>
+            <strong class="kpi-value" id="kpiRoutes">0</strong>
+          </div>
+          <div class="kpi-card kpi-wide">
+            <span class="kpi-label">Crypto Backend</span>
+            <strong class="kpi-value mono" id="kpiBackend">-</strong>
+          </div>
+        </div>
+
+        <div class="subtabs">
+          <button type="button" class="subtab-btn active" data-subtab="routes">Registered Routes</button>
+          <button type="button" class="subtab-btn" data-subtab="raw">Raw Payloads</button>
+        </div>
+
+        <div class="subtab-pane active" id="routesPane">
+          <div class="routes-list" id="routesList"></div>
+        </div>
+
+        <div class="subtab-pane" id="rawPane">
+          <pre class="raw-log" id="rawLog">No simulated events yet.</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Floating Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <!-- Modal Alert for show_alert=True -->
+  <div class="modal-backdrop" id="alertModal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="alertTitle">
+      <div class="modal-title" id="alertTitle">Bot Alert</div>
+      <div class="modal-body" id="alertBody" dir="auto"></div>
+      <div class="modal-actions">
+        <button type="button" class="send-btn" id="alertCloseBtn">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/studio_ui/app.js"></script>
+</body>
+</html>

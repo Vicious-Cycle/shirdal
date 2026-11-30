@@ -149,7 +149,10 @@ def cmd_studio(args: argparse.Namespace) -> int:
 
     disp = Dispatcher()
     if args.target and Path(args.target).exists():
-        ns = runpy.run_path(str(Path(args.target).resolve()))
+        script = Path(args.target).resolve()
+        sys.path.insert(0, str(script.parent))
+        os.chdir(script.parent)
+        ns = runpy.run_path(str(script.name))
         bot = ns.get("bot")
         if bot is not None and hasattr(bot, "dispatcher"):
             disp = bot.dispatcher
