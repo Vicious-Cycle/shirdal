@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.2] - 2026-11-30
+
+### Added
+- **Shirdal Studio:** Modular responsive `studio_ui` (`index.html`, `styles.css`, `app.js`) with Telegram-style bubbles, in-place `edit_message` / `delete_messages`, colored & disabled inline buttons, `<tg-emoji>` / `<tg-spoiler>` rendering, media attachment simulation, tap-to-reply, user message `EDIT_MESSAGE`, route search, JSON export, and `--token` auth.
+- **SelfBot Simulation:** Added `SelfBot (Outgoing)` mode (`is_outgoing=True`), non-blocking async `/api/poll` for `auto_delete` timers, and Telegram validation (`MESSAGE_TOO_LONG`, `MESSAGE_NOT_MODIFIED`).
+
 ## [1.1.1] - 2026-11-29
 
 ### Fixed
