@@ -131,7 +131,12 @@ class HybridAdapter:
         reply_to: int | None = None,
         parse_mode: str | None = "html",
     ) -> list[MessageEvent]:
-        return await self.primary.send_album(
+        has_large = any(
+            (sz := _media_size_bytes(item)) is not None and sz > self.large_file_threshold
+            for item in media_items
+        )
+        target = self.mtproto if has_large else self.primary
+        return await target.send_album(
             chat_id, media_items, caption=caption, reply_to=reply_to, parse_mode=parse_mode
         )
 
@@ -148,7 +153,7 @@ class HybridAdapter:
             )
         except Exception as exc:
             msg = str(exc).lower()
-            if "too big" in msg or "file is too big" in msg or "20" in msg:
+            if "file is too big" in msg or "too big" in msg or "20 mb" in msg or "20mb" in msg:
                 return await self.mtproto.download_media(
                     message, destination=destination, progress=progress
                 )

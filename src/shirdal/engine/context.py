@@ -719,3 +719,130 @@ class Context:
             finalize=finalize,
             mode=mode,
         )
+
+    async def reply_widget(
+        self,
+        widget_url: str,
+        *,
+        data: str | None = None,
+        title: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Context:
+        """Reply with an interactive HTML Widget (Bot API 10.4+)."""
+        fn = getattr(self.adapter, "send_widget", None)
+        if fn is None:
+            raise AttributeError("Current adapter does not support send_widget.")
+        sent = await fn(
+            self.chat_id,
+            widget_url,
+            data=data,
+            title=title,
+            reply_to=self.message.id,
+            reply_markup=reply_markup,
+            **kwargs,
+        )
+        return Context(
+            sent,
+            self.adapter,
+            task_pool=self._task_pool,
+            storage=self.state.storage,
+        )
+
+    async def reply_poll(
+        self,
+        question: str,
+        options: Sequence[dict[str, Any] | str],
+        **kwargs: Any,
+    ) -> Context:
+        """Reply with a standard or Mighty Poll (Bot API 9.6+)."""
+        fn = getattr(self.adapter, "send_poll", None)
+        if fn is None:
+            raise AttributeError("Current adapter does not support send_poll.")
+        sent = await fn(
+            self.chat_id,
+            question,
+            options,
+            reply_to=self.message.id,
+            **kwargs,
+        )
+        return Context(
+            sent,
+            self.adapter,
+            task_pool=self._task_pool,
+            storage=self.state.storage,
+        )
+
+    async def reply_live_photo(
+        self,
+        photo: str,
+        video: str,
+        *,
+        caption: str | None = None,
+        **kwargs: Any,
+    ) -> Context:
+        """Reply with a Live Photo (Bot API 10.0+)."""
+        fn = getattr(self.adapter, "send_live_photo", None)
+        if fn is None:
+            raise AttributeError("Current adapter does not support send_live_photo.")
+        sent = await fn(
+            self.chat_id,
+            photo,
+            video,
+            caption=caption,
+            reply_to=self.message.id,
+            **kwargs,
+        )
+        return Context(
+            sent,
+            self.adapter,
+            task_pool=self._task_pool,
+            storage=self.state.storage,
+        )
+
+    async def reply_checklist(
+        self,
+        business_connection_id: str,
+        checklist: dict[str, Any],
+        **kwargs: Any,
+    ) -> Context:
+        """Reply with an interactive checklist (Bot API 9.1+)."""
+        fn = getattr(self.adapter, "send_checklist", None)
+        if fn is None:
+            raise AttributeError("Current adapter does not support send_checklist.")
+        sent = await fn(
+            business_connection_id,
+            self.chat_id,
+            checklist,
+            reply_to=self.message.id,
+            **kwargs,
+        )
+        return Context(
+            sent,
+            self.adapter,
+            task_pool=self._task_pool,
+            storage=self.state.storage,
+        )
+
+    async def answer_guest(
+        self,
+        *,
+        text: str | None = None,
+        rich_message: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Context:
+        """Reply to an incoming guest_message using its guest_query_id (Bot API 10.0+)."""
+        fn = getattr(self.adapter, "answer_guest_query", None)
+        if fn is None:
+            raise AttributeError("Current adapter does not support answer_guest_query.")
+        raw = self.message.raw if isinstance(self.message.raw, dict) else {}
+        gqid = str(raw.get("guest_query_id") or (raw.get("guest_message") or {}).get("guest_query_id") or "")
+        if not gqid:
+            raise ValueError("No guest_query_id found on this message.")
+        sent = await fn(gqid, text=text, rich_message=rich_message, **kwargs)
+        return Context(
+            sent,
+            self.adapter,
+            task_pool=self._task_pool,
+            storage=self.state.storage,
+        )

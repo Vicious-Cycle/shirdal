@@ -97,6 +97,60 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await studio.stop()
 
+    async def test_studio_rejects_malformed_requests_cleanly(self) -> None:
+        disp = Dispatcher()
+        studio = ShirdalStudio(disp, host="127.0.0.1", port=0)
+        port = await studio.start()
+        try:
+            # 1. Invalid JSON body
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            bad_body = b"{invalid-json"
+            writer.write(
+                (
+                    f"POST /api/simulate HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Length: {len(bad_body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + bad_body
+            )
+            await writer.drain()
+            resp = await asyncio.wait_for(reader.read(), timeout=2.0)
+            writer.close()
+            head, _, payload = resp.partition(b"\r\n\r\n")
+            self.assertEqual(int(head.split(b" ")[1]), 400)
+            self.assertIn("error", json.loads(payload.decode("utf-8")))
+
+            # 2. Invalid Content-Length
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(
+                (
+                    f"POST /api/simulate HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Length: not-a-number\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+            )
+            await writer.drain()
+            resp2 = await asyncio.wait_for(reader.read(), timeout=2.0)
+            writer.close()
+            head2, _, _ = resp2.partition(b"\r\n\r\n")
+            self.assertEqual(int(head2.split(b" ")[1]), 400)
+        finally:
+            await studio.stop()
+
+    async def test_crypto_wire_message_and_factorize_edge_cases(self) -> None:
+        import struct
+        from shirdal.mtproto.crypto import AuthKey, MTProtoCryptoError, factorize_pq
+
+        ak = AuthKey(b"\x22" * 256)
+        bad_inner = struct.pack("<qQqII", 1, 2, 3, 4, 0xFFFFFFFF) + b"ABCD"
+        pkt = ak.encrypt_packet(bad_inner, from_client=True)
+        with self.assertRaises(MTProtoCryptoError):
+            ak.decrypt_wire_message(pkt, from_client=True)
+        with self.assertRaises(MTProtoCryptoError):
+            factorize_pq(17)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1901,6 +1901,24 @@ class NativeMTProtoAdapter:
             params["url"] = url
         return bool(await self.call("messages.setBotCallbackAnswer", **params))
 
+    async def answer_callback(
+        self,
+        callback_query_id: str,
+        *,
+        text: str | None = None,
+        show_alert: bool = False,
+        url: str | None = None,
+        cache_time: int | None = None,
+    ) -> bool:
+        """Unified alias for :meth:`answer_callback_query`."""
+        return await self.answer_callback_query(
+            callback_query_id,
+            text=text,
+            show_alert=show_alert,
+            url=url,
+            cache_time=cache_time,
+        )
+
     async def answer_inline_query(
         self,
         query_id: int,

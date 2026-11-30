@@ -234,3 +234,23 @@ def unpack_gzip(reader: TLReader, *, expect_header: bool = True) -> bytes:
         return gzip.decompress(compressed)
     except OSError as exc:
         raise TLDecodeError(f"Invalid gzip_packed payload: {exc}") from exc
+
+
+try:
+    import shircrypt as _shircrypt  # type: ignore[import-not-found]
+except ImportError:
+    _shircrypt = None
+
+
+def native_tl_writer() -> object:
+    """Return shircrypt's Rust TLBinaryWriter when available, else pure-Python TLWriter."""
+    if _shircrypt is not None and getattr(_shircrypt, "BACKEND", None) == "rust" and hasattr(_shircrypt, "TLBinaryWriter"):
+        return _shircrypt.TLBinaryWriter()
+    return TLWriter()
+
+
+def native_tl_reader(data: bytes | bytearray | memoryview) -> object:
+    """Return shircrypt's Rust TLBinaryReader when available, else pure-Python TLReader."""
+    if _shircrypt is not None and getattr(_shircrypt, "BACKEND", None) == "rust" and hasattr(_shircrypt, "TLBinaryReader"):
+        return _shircrypt.TLBinaryReader(bytes(data))
+    return TLReader(data)

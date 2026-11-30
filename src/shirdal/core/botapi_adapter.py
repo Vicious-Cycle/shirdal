@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import functools
 import html
 import http.client
 import queue
@@ -16,6 +18,7 @@ from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
 from shirdal.core.adapter import AdapterError, FloodWaitError
+from shirdal.core.runtime import RuntimeProfile
 from shirdal.core.events import (
     ChatAction,
     ChatRef,
@@ -41,6 +44,11 @@ except ImportError:
 
     def _json_loads(data: bytes) -> Any:
         return json.loads(data.decode("utf-8"))
+
+try:
+    import aiohttp as _aiohttp  # type: ignore[import-not-found]
+except ImportError:
+    _aiohttp = None
 
 
 _PARSE_MODE_MAP = {
@@ -398,8 +406,9 @@ class BotAPIAdapter:
         base_url: str = "https://api.telegram.org",
         poll_timeout: int = 30,
         allowed_updates: Sequence[str] | None = None,
-        pool_size: int = 4,
+        pool_size: int | None = None,
         fetch_me: bool = True,
+        http_backend: str = "auto",
     ) -> None:
         token = bot_token.strip()
         if not token or ":" not in token:
@@ -417,8 +426,19 @@ class BotAPIAdapter:
         self._allowed_updates = list(
             allowed_updates or ("message", "edited_message", "channel_post", "edited_channel_post", "callback_query", "inline_query")
         )
-        self._pool_size = max(1, int(pool_size))
+        auto_prof = RuntimeProfile.auto()
+        self._pool_size = max(1, int(pool_size if pool_size is not None else auto_prof.http_pool_size))
         self._ssl_ctx = ssl.create_default_context() if self._scheme == "https" else None
+        if http_backend not in ("auto", "aiohttp", "stdlib"):
+            raise ValueError("http_backend must be 'auto', 'aiohttp', or 'stdlib'")
+        self._use_aiohttp = (
+            (_aiohttp is not None) if http_backend == "auto" else (http_backend == "aiohttp" and _aiohttp is not None)
+        )
+        self._aiohttp_session: Any = None
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(self._pool_size, 4),
+            thread_name_prefix="shirdal-http",
+        )
 
         self._conn_pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(
             maxsize=self._pool_size
@@ -433,6 +453,7 @@ class BotAPIAdapter:
         self._fetch_me = fetch_me
         self.bot_id: int | None = None
         self.bot_username: str | None = None
+        self.bot_full_info: dict[str, Any] | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -461,10 +482,10 @@ class BotAPIAdapter:
         headers: dict[str, str] = {"Connection": "keep-alive"}
         body: bytes
 
+        boundary = f"----ShirdalBoundary{uuid.uuid4().hex}" if files else ""
         if files:
-            boundary = f"----ShirdalBoundary{uuid.uuid4().hex}"
             headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
-            body = self._encode_multipart(boundary, payload or {}, files)
+            body = b""
         else:
             headers["Content-Type"] = "application/json"
             body = _json_dumps(payload or {})
@@ -481,7 +502,12 @@ class BotAPIAdapter:
         try:
             for attempt in range(2):
                 try:
-                    conn.request("POST", path, body=body, headers=headers)
+                    if files:
+                        self._send_multipart_streaming(
+                            conn, path, boundary, payload or {}, files, headers
+                        )
+                    else:
+                        conn.request("POST", path, body=body, headers=headers)
                     resp = conn.getresponse()
                     raw = resp.read()
                     status = resp.status
@@ -551,6 +577,74 @@ class BotAPIAdapter:
         chunks.append(b"--" + b + b"--\r\n")
         return b"".join(chunks)
 
+    @staticmethod
+    def _send_multipart_streaming(
+        conn: http.client.HTTPConnection,
+        path: str,
+        boundary: str,
+        fields: dict[str, Any],
+        files: dict[str, tuple[str, bytes, str]],
+        headers: dict[str, str],
+        chunk_size: int = 65536,
+    ) -> None:
+        """Stream multipart/form-data in fixed chunks without concatenating large files in RAM."""
+        b = boundary.encode("ascii")
+        prefix_parts: list[bytes] = []
+        for key, value in fields.items():
+            if value is None:
+                continue
+            val_str = (
+                _json_dumps(value).decode("utf-8")
+                if isinstance(value, (dict, list))
+                else str(value)
+            )
+            prefix_parts.append(
+                b"--"
+                + b
+                + b'\r\nContent-Disposition: form-data; name="'
+                + key.encode("utf-8")
+                + b'"\r\n\r\n'
+                + val_str.encode("utf-8")
+                + b"\r\n"
+            )
+
+        file_segments: list[tuple[bytes, bytes, bytes]] = []
+        total_len = sum(len(p) for p in prefix_parts)
+        for field_name, (filename, content, mime) in files.items():
+            head = (
+                b"--"
+                + b
+                + b'\r\nContent-Disposition: form-data; name="'
+                + field_name.encode("utf-8")
+                + b'"; filename="'
+                + filename.encode("utf-8")
+                + b'"\r\nContent-Type: '
+                + mime.encode("ascii")
+                + b"\r\n\r\n"
+            )
+            tail = b"\r\n"
+            file_segments.append((head, content, tail))
+            total_len += len(head) + len(content) + len(tail)
+
+        closing = b"--" + b + b"--\r\n"
+        total_len += len(closing)
+
+        conn.putrequest("POST", path)
+        for hk, hv in headers.items():
+            conn.putheader(hk, hv)
+        conn.putheader("Content-Length", str(total_len))
+        conn.endheaders()
+
+        for p in prefix_parts:
+            conn.send(p)
+        for head, content, tail in file_segments:
+            conn.send(head)
+            mv = memoryview(content)
+            for off in range(0, len(content), chunk_size):
+                conn.send(mv[off : off + chunk_size])
+            conn.send(tail)
+        conn.send(closing)
+
     async def call(
         self,
         method: str,
@@ -563,6 +657,69 @@ class BotAPIAdapter:
             data.update(kwargs)
         return await self._call(method, data or None)
 
+    async def _get_aiohttp_session(self) -> Any:
+        if self._aiohttp_session is None or self._aiohttp_session.closed:
+            connector = _aiohttp.TCPConnector(
+                limit=max(self._pool_size * 4, 32),
+                ttl_dns_cache=300,
+                ssl=self._ssl_ctx if self._ssl_ctx is not None else False,
+            )
+            self._aiohttp_session = _aiohttp.ClientSession(
+                connector=connector,
+                json_serialize=lambda obj: _json_dumps(obj).decode("utf-8"),
+            )
+        return self._aiohttp_session
+
+    async def _request_aiohttp(
+        self,
+        method: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        files: dict[str, tuple[str, bytes, str]] | None = None,
+        timeout: float = 30.0,
+    ) -> Any:
+        session = await self._get_aiohttp_session()
+        url = f"{self._scheme}://{self._host}:{self._port}{self._base_path}/{method}"
+        req_timeout = _aiohttp.ClientTimeout(total=timeout)
+        try:
+            if files:
+                form = _aiohttp.FormData()
+                for key, value in (payload or {}).items():
+                    if value is None:
+                        continue
+                    val_str = (
+                        _json_dumps(value).decode("utf-8")
+                        if isinstance(value, (dict, list))
+                        else str(value)
+                    )
+                    form.add_field(key, val_str)
+                for field_name, (filename, content, mime) in files.items():
+                    form.add_field(field_name, content, filename=filename, content_type=mime)
+                async with session.post(url, data=form, timeout=req_timeout) as resp:
+                    status = resp.status
+                    raw = await resp.read()
+            else:
+                body = _json_dumps(payload or {})
+                async with session.post(
+                    url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=req_timeout,
+                ) as resp:
+                    status = resp.status
+                    raw = await resp.read()
+            data = _json_loads(raw)
+        except Exception as exc:
+            raise AdapterError(f"Bot API request failed ({method}): {exc}") from exc
+
+        if not data.get("ok", False):
+            params = data.get("parameters") or {}
+            retry_after = params.get("retry_after")
+            if status == 429 or retry_after is not None:
+                raise FloodWaitError(float(retry_after or 1), data.get("description"))
+            raise AdapterError(f"Telegram Bot API error ({method}): {data.get('description', status)}")
+        return data.get("result")
+
     async def _call(
         self,
         method: str,
@@ -571,22 +728,30 @@ class BotAPIAdapter:
         files: dict[str, tuple[str, bytes, str]] | None = None,
         timeout: float = 30.0,
     ) -> Any:
-        return await asyncio.to_thread(
+        if self._use_aiohttp:
+            return await self._request_aiohttp(method, payload, files=files, timeout=timeout)
+        loop = asyncio.get_running_loop()
+        fn = functools.partial(
             self._request_sync,
             method,
             payload,
             files=files,
             timeout=timeout,
         )
+        return await loop.run_in_executor(self._executor, fn)
+
+    async def __aenter__(self) -> BotAPIAdapter:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.disconnect()
 
     async def connect(self) -> None:
         if self._connected:
             return
         if self._fetch_me:
-            me = await self._call("getMe")
-            if isinstance(me, dict):
-                self.bot_id = int(me.get("id", 0)) or None
-                self.bot_username = me.get("username")
+            await self.get_me()
         self._connected = True
         self._poll_conn = self._new_connection(float(self._poll_timeout + 10))
         self._poller_task = asyncio.create_task(self._poll_loop())
@@ -610,6 +775,10 @@ class BotAPIAdapter:
                 self._conn_pool.get_nowait().close()
             except queue.Empty:
                 break
+
+        if self._aiohttp_session is not None and not self._aiohttp_session.closed:
+            await self._aiohttp_session.close()
+            self._aiohttp_session = None
 
         await self._queue.put(None)
 
@@ -647,6 +816,12 @@ class BotAPIAdapter:
             return UpdateEvent(
                 type=EventType.NEW_MESSAGE,
                 message=self._normalize_message(upd["message"]),
+                raw=upd,
+            )
+        if "guest_message" in upd:
+            return UpdateEvent(
+                type=EventType.NEW_MESSAGE,
+                message=self._normalize_message(upd["guest_message"]),
                 raw=upd,
             )
         if "edited_message" in upd:
@@ -1844,6 +2019,466 @@ class BotAPIAdapter:
         res = await self._call("sendRichMessageDraft", payload)
         return bool(res)
 
+    async def get_me(self) -> dict[str, Any]:
+        """Fetch BotFullInfo (Bot API 10.5+) and refresh cached bot metadata."""
+        me = await self._call("getMe")
+        if isinstance(me, dict):
+            self.bot_full_info = me
+            self.bot_id = int(me.get("id", 0)) or None
+            self.bot_username = me.get("username")
+            return me
+        return {}
+
+    async def get_my_star_balance(self) -> dict[str, Any]:
+        """Return the bot's current Telegram Stars balance (Bot API 9.1+)."""
+        res = await self._call("getMyStarBalance")
+        return res if isinstance(res, dict) else {}
+
+    async def send_checklist(
+        self,
+        business_connection_id: str,
+        chat_id: int | str,
+        checklist: dict[str, Any],
+        *,
+        disable_notification: bool = False,
+        protect_content: bool = False,
+        reply_to: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> MessageEvent:
+        """Send an interactive checklist on behalf of a business account (Bot API 9.1+)."""
+        payload: dict[str, Any] = {
+            "business_connection_id": business_connection_id,
+            "chat_id": chat_id,
+            "checklist": checklist,
+        }
+        if disable_notification:
+            payload["disable_notification"] = True
+        if protect_content:
+            payload["protect_content"] = True
+        if reply_to is not None:
+            payload["reply_parameters"] = {"message_id": reply_to}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        res = await self._call("sendChecklist", payload)
+        return self._normalize_message(res)
+
+    async def edit_message_checklist(
+        self,
+        business_connection_id: str,
+        chat_id: int | str,
+        message_id: int,
+        checklist: dict[str, Any],
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> MessageEvent:
+        """Edit an existing checklist message (Bot API 9.1+)."""
+        payload: dict[str, Any] = {
+            "business_connection_id": business_connection_id,
+            "chat_id": chat_id,
+            "message_id": int(message_id),
+            "checklist": checklist,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        res = await self._call("editMessageChecklist", payload)
+        return self._normalize_message(res)
+
+    async def approve_suggested_post(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        *,
+        send_date: int | None = None,
+    ) -> bool:
+        """Approve a suggested post in a channel direct messages chat (Bot API 9.2+)."""
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": int(message_id)}
+        if send_date is not None:
+            payload["send_date"] = int(send_date)
+        return bool(await self._call("approveSuggestedPost", payload))
+
+    async def decline_suggested_post(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        *,
+        comment: str | None = None,
+    ) -> bool:
+        """Decline a suggested post in a channel direct messages chat (Bot API 9.2+)."""
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": int(message_id)}
+        if comment is not None:
+            payload["comment"] = comment
+        return bool(await self._call("declineSuggestedPost", payload))
+
+    async def get_managed_bot_token(self, user_id: int) -> str:
+        """Get the token of a managed bot created for this bot (Bot API 9.6+)."""
+        res = await self._call("getManagedBotToken", {"user_id": int(user_id)})
+        return str(res)
+
+    async def replace_managed_bot_token(self, user_id: int) -> str:
+        """Revoke and regenerate the token of a managed bot (Bot API 9.6+)."""
+        res = await self._call("replaceManagedBotToken", {"user_id": int(user_id)})
+        return str(res)
+
+    async def save_prepared_keyboard_button(
+        self,
+        user_id: int,
+        button: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Store a keyboard button for a Mini App request (Bot API 9.6+)."""
+        res = await self._call(
+            "savePreparedKeyboardButton",
+            {"user_id": int(user_id), "button": button},
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def send_poll(
+        self,
+        chat_id: int | str,
+        question: str,
+        options: Sequence[dict[str, Any] | str],
+        *,
+        is_anonymous: bool | None = None,
+        poll_type: str | None = None,
+        allows_multiple_answers: bool | None = None,
+        allows_revoting: bool | None = None,
+        shuffle_options: bool | None = None,
+        allow_adding_options: bool | None = None,
+        hide_results_until_closes: bool | None = None,
+        correct_option_ids: Sequence[int] | None = None,
+        explanation: str | None = None,
+        explanation_parse_mode: str | None = None,
+        description: str | None = None,
+        question_parse_mode: str | None = None,
+        media: dict[str, Any] | None = None,
+        members_only: bool | None = None,
+        country_codes: Sequence[str] | None = None,
+        open_period: int | None = None,
+        close_date: int | None = None,
+        is_closed: bool | None = None,
+        message_thread_id: int | None = None,
+        reply_to: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        ephemeral_message_parameters: dict[str, Any] | None = None,
+        disable_notification: bool = False,
+        protect_content: bool = False,
+    ) -> MessageEvent:
+        """Send a standard or Mighty Poll (Bot API 9.6 - 10.3+)."""
+        norm_opts = [{"text": o} if isinstance(o, str) else dict(o) for o in options]
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "question": question,
+            "options": norm_opts,
+        }
+        if poll_type is not None:
+            payload["type"] = poll_type
+        if question_parse_mode is not None:
+            payload["question_parse_mode"] = question_parse_mode
+        if explanation is not None:
+            payload["explanation"] = explanation
+        if explanation_parse_mode is not None:
+            payload["explanation_parse_mode"] = explanation_parse_mode
+        if description is not None:
+            payload["description"] = description
+        if media is not None:
+            payload["media"] = media
+        if correct_option_ids is not None:
+            payload["correct_option_ids"] = [int(i) for i in correct_option_ids]
+        if country_codes is not None:
+            payload["country_codes"] = list(country_codes)
+        for k, v in (
+            ("is_anonymous", is_anonymous),
+            ("allows_multiple_answers", allows_multiple_answers),
+            ("allows_revoting", allows_revoting),
+            ("shuffle_options", shuffle_options),
+            ("allow_adding_options", allow_adding_options),
+            ("hide_results_until_closes", hide_results_until_closes),
+            ("members_only", members_only),
+            ("is_closed", is_closed),
+        ):
+            if v is not None:
+                payload[k] = bool(v)
+        if open_period is not None:
+            payload["open_period"] = int(open_period)
+        if close_date is not None:
+            payload["close_date"] = int(close_date)
+        if message_thread_id is not None:
+            payload["message_thread_id"] = int(message_thread_id)
+        if reply_to is not None:
+            payload["reply_parameters"] = {"message_id": reply_to}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if ephemeral_message_parameters is not None:
+            payload["ephemeral_message_parameters"] = ephemeral_message_parameters
+        if disable_notification:
+            payload["disable_notification"] = True
+        if protect_content:
+            payload["protect_content"] = True
+        res = await self._call("sendPoll", payload)
+        return self._normalize_message(res)
+
+    async def answer_guest_query(
+        self,
+        guest_query_id: str,
+        *,
+        text: str | None = None,
+        rich_message: dict[str, Any] | None = None,
+        parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        **extra: Any,
+    ) -> MessageEvent:
+        """Reply to a guest_message update in a chat the bot has not joined (Bot API 10.0+)."""
+        payload: dict[str, Any] = {"guest_query_id": guest_query_id, **extra}
+        if text is not None:
+            payload["text"] = text
+        if rich_message is not None:
+            payload["rich_message"] = rich_message
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        res = await self._call("answerGuestQuery", payload)
+        return self._normalize_message(res)
+
+    async def send_live_photo(
+        self,
+        chat_id: int | str,
+        photo: str,
+        video: str,
+        *,
+        caption: str | None = None,
+        parse_mode: str | None = None,
+        message_thread_id: int | None = None,
+        reply_to: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        ephemeral_message_parameters: dict[str, Any] | None = None,
+        disable_notification: bool = False,
+        protect_content: bool = False,
+    ) -> MessageEvent:
+        """Send a Live Photo (paired still photo + motion video) (Bot API 10.0+)."""
+        payload: dict[str, Any] = {"chat_id": chat_id, "photo": photo, "video": video}
+        if caption is not None:
+            payload["caption"] = caption
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
+        if message_thread_id is not None:
+            payload["message_thread_id"] = int(message_thread_id)
+        if reply_to is not None:
+            payload["reply_parameters"] = {"message_id": reply_to}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if ephemeral_message_parameters is not None:
+            payload["ephemeral_message_parameters"] = ephemeral_message_parameters
+        if disable_notification:
+            payload["disable_notification"] = True
+        if protect_content:
+            payload["protect_content"] = True
+        res = await self._call("sendLivePhoto", payload)
+        return self._normalize_message(res)
+
+    async def delete_message_reaction(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        *,
+        user_id: int | None = None,
+        sender_chat_id: int | None = None,
+        reaction: Sequence[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Delete a user's or chat's reaction from a message (Bot API 10.0+)."""
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": int(message_id)}
+        if user_id is not None:
+            payload["user_id"] = int(user_id)
+        if sender_chat_id is not None:
+            payload["sender_chat_id"] = int(sender_chat_id)
+        if reaction is not None:
+            payload["reaction"] = list(reaction)
+        return bool(await self._call("deleteMessageReaction", payload))
+
+    async def delete_all_message_reactions(
+        self,
+        chat_id: int | str,
+        message_id: int,
+    ) -> bool:
+        """Clear all reactions on a message (Bot API 10.0+)."""
+        return bool(
+            await self._call(
+                "deleteAllMessageReactions",
+                {"chat_id": chat_id, "message_id": int(message_id)},
+            )
+        )
+
+    async def answer_chat_join_request_query(
+        self,
+        query_id: str,
+        *,
+        approve: bool = True,
+        text: str | None = None,
+    ) -> bool:
+        """Answer a join request verification query (Bot API 10.1+)."""
+        payload: dict[str, Any] = {"query_id": query_id, "approve": bool(approve)}
+        if text is not None:
+            payload["text"] = text
+        return bool(await self._call("answerChatJoinRequestQuery", payload))
+
+    async def send_chat_join_request_web_app(
+        self,
+        query_id: str,
+        url: str,
+        *,
+        text: str | None = None,
+    ) -> bool:
+        """Send a verification Web App for a chat join request query (Bot API 10.1+)."""
+        payload: dict[str, Any] = {"query_id": query_id, "url": url}
+        if text is not None:
+            payload["text"] = text
+        return bool(await self._call("sendChatJoinRequestWebApp", payload))
+
+    async def send_widget(
+        self,
+        chat_id: int | str | None,
+        widget_url: str,
+        *,
+        data: str | None = None,
+        title: str | None = None,
+        message_thread_id: int | None = None,
+        reply_to: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        ephemeral_message_parameters: dict[str, Any] | None = None,
+        disable_notification: bool = False,
+        protect_content: bool = False,
+        **extra: Any,
+    ) -> MessageEvent:
+        """Send an interactive HTML Widget message (Bot API 10.4+)."""
+        payload: dict[str, Any] = {"widget_url": widget_url, **extra}
+        if chat_id is not None:
+            payload["chat_id"] = chat_id
+        if data is not None:
+            payload["data"] = data
+        if title is not None:
+            payload["title"] = title
+        if message_thread_id is not None:
+            payload["message_thread_id"] = int(message_thread_id)
+        if reply_to is not None:
+            payload["reply_parameters"] = {"message_id": reply_to}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if ephemeral_message_parameters is not None:
+            payload["ephemeral_message_parameters"] = ephemeral_message_parameters
+        if disable_notification:
+            payload["disable_notification"] = True
+        if protect_content:
+            payload["protect_content"] = True
+        res = await self._call("sendWidget", payload)
+        return self._normalize_message(res)
+
+    async def send_shared_widget(
+        self,
+        chat_id: int | str,
+        widget_id: str,
+        *,
+        data: str | None = None,
+        message_thread_id: int | None = None,
+        reply_to: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        disable_notification: bool = False,
+        protect_content: bool = False,
+        **extra: Any,
+    ) -> MessageEvent:
+        """Send a shared HTML Widget instance (Bot API 10.4+)."""
+        payload: dict[str, Any] = {"chat_id": chat_id, "widget_id": widget_id, **extra}
+        if data is not None:
+            payload["data"] = data
+        if message_thread_id is not None:
+            payload["message_thread_id"] = int(message_thread_id)
+        if reply_to is not None:
+            payload["reply_parameters"] = {"message_id": reply_to}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if disable_notification:
+            payload["disable_notification"] = True
+        if protect_content:
+            payload["protect_content"] = True
+        res = await self._call("sendSharedWidget", payload)
+        return self._normalize_message(res)
+
+    async def answer_widget_query(
+        self,
+        widget_query_id: str,
+        *,
+        data: str | None = None,
+        error_text: str | None = None,
+        **extra: Any,
+    ) -> bool:
+        """Answer an incoming WidgetQuery or SharedWidgetQuery (Bot API 10.4+)."""
+        payload: dict[str, Any] = {"widget_query_id": widget_query_id, **extra}
+        if data is not None:
+            payload["data"] = data
+        if error_text is not None:
+            payload["error_text"] = error_text
+        return bool(await self._call("answerWidgetQuery", payload))
+
+    async def edit_message_widget_data(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        data: str,
+    ) -> MessageEvent:
+        """Update the JSON/string state of a sent HTML Widget (Bot API 10.4+)."""
+        res = await self._call(
+            "editMessageWidgetData",
+            {"chat_id": chat_id, "message_id": int(message_id), "data": data},
+        )
+        return self._normalize_message(res)
+
+    async def edit_shared_widget_data(
+        self,
+        widget_id: str,
+        data: str,
+    ) -> bool:
+        """Update the state of a shared HTML Widget (Bot API 10.4+)."""
+        return bool(
+            await self._call("editSharedWidgetData", {"widget_id": widget_id, "data": data})
+        )
+
+    async def get_unique_gift(self, name: str) -> dict[str, Any]:
+        """Look up a collectible UniqueGift by its slug/name (Bot API 10.4+)."""
+        res = await self._call("getUniqueGift", {"name": name})
+        return res if isinstance(res, dict) else {}
+
+    async def delete_business_account_gift(
+        self,
+        business_connection_id: str,
+        owned_gift_id: str,
+    ) -> bool:
+        """Delete a regular gift from a connected business account (Bot API 10.4+)."""
+        return bool(
+            await self._call(
+                "deleteBusinessAccountGift",
+                {
+                    "business_connection_id": business_connection_id,
+                    "owned_gift_id": owned_gift_id,
+                },
+            )
+        )
+
+    async def answer_callback_query(
+        self,
+        callback_query_id: str,
+        *,
+        text: str | None = None,
+        show_alert: bool = False,
+        url: str | None = None,
+        cache_time: int | None = None,
+    ) -> bool:
+        """Unified alias for :meth:`answer_callback`."""
+        return await self.answer_callback(
+            callback_query_id,
+            text=text,
+            show_alert=show_alert,
+            url=url,
+            cache_time=cache_time,
+        )
+
     def create_webhook_server(
         self,
         *,
@@ -1853,17 +2488,20 @@ class BotAPIAdapter:
         secret_token: str | None = None,
     ) -> WebhookServer:
         """Create a zero-dependency asyncio WebhookServer bound to this adapter."""
+        prof = RuntimeProfile.auto()
         return WebhookServer(
             self,
             host=host,
             port=port,
             path=path,
             secret_token=secret_token,
+            max_queue_size=prof.webhook_queue_size,
+            workers=prof.webhook_workers,
         )
 
 
 class WebhookServer:
-    """Zero-dependency asyncio HTTP/1.1 webhook server for BotAPIAdapter."""
+    """Zero-dependency asyncio HTTP/1.1 webhook server with bounded worker queue."""
 
     def __init__(
         self,
@@ -1874,6 +2512,8 @@ class WebhookServer:
         path: str = "/webhook",
         secret_token: str | None = None,
         max_body_bytes: int = 2 * 1024 * 1024,
+        max_queue_size: int = 4096,
+        workers: int = 8,
     ) -> None:
         self.adapter = adapter
         self.host = host
@@ -1881,7 +2521,11 @@ class WebhookServer:
         self.path = "/" + path.lstrip("/")
         self.secret_token = secret_token
         self.max_body_bytes = max_body_bytes
+        self.max_queue_size = max(1, int(max_queue_size))
+        self.workers = max(1, int(workers))
         self._server: asyncio.AbstractServer | None = None
+        self._work_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+        self._worker_tasks: list[asyncio.Task[Any]] = []
 
     @property
     def bound_port(self) -> int:
@@ -1889,9 +2533,26 @@ class WebhookServer:
             return int(self._server.sockets[0].getsockname()[1])
         return self.port
 
+    async def _worker_loop(self, q: asyncio.Queue[dict[str, Any] | None]) -> None:
+        while True:
+            update = await q.get()
+            try:
+                if update is None:
+                    return
+                event = self.adapter._normalize_update(update)
+                if event is not None:
+                    await self.adapter._queue.put(event)
+            finally:
+                q.task_done()
+
     async def start(self) -> None:
         if self._server is not None:
             return
+        self._work_queue = asyncio.Queue(maxsize=self.max_queue_size)
+        self._worker_tasks = [
+            asyncio.create_task(self._worker_loop(self._work_queue))
+            for _ in range(self.workers)
+        ]
         self._server = await asyncio.start_server(
             self._handle_client,
             self.host,
@@ -1904,6 +2565,13 @@ class WebhookServer:
         self._server.close()
         await self._server.wait_closed()
         self._server = None
+        if self._work_queue is not None:
+            for _ in self._worker_tasks:
+                await self._work_queue.put(None)
+        if self._worker_tasks:
+            await asyncio.gather(*self._worker_tasks, return_exceptions=True)
+            self._worker_tasks.clear()
+        self._work_queue = None
 
     async def _write_response(
         self,
@@ -1977,9 +2645,21 @@ class WebhookServer:
                 await self._write_response(writer, 400, "Bad Request", {"ok": False, "error": "expected json object"})
                 return
 
-            event = self.adapter._normalize_update(update)
-            if event is not None:
-                await self.adapter._queue.put(event)
+            if self._work_queue is not None:
+                try:
+                    self._work_queue.put_nowait(update)
+                except asyncio.QueueFull:
+                    await self._write_response(
+                        writer,
+                        503,
+                        "Service Unavailable",
+                        {"ok": False, "error": "webhook queue full"},
+                    )
+                    return
+            else:
+                event = self.adapter._normalize_update(update)
+                if event is not None:
+                    await self.adapter._queue.put(event)
             await self._write_response(writer, 200, "OK", {"ok": True})
         except Exception as exc:
             try:

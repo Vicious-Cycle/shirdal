@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from shirdal.core.adapter import TransportAdapter
+from shirdal.core.runtime import RuntimeProfile
 from shirdal.core.events import ChatRef, EventType, MessageEvent, UpdateEvent
 from shirdal.engine.context import Context
 from shirdal.engine.di import wrap_di_handler
@@ -38,6 +39,7 @@ class Dispatcher:
         task_pool: set[asyncio.Task[Any]] | None = None,
         storage: FSMStorage | None = None,
         fsm_strategy: FSMStrategy = FSMStrategy.USER_IN_CHAT,
+        max_concurrency: int | None = None,
     ) -> None:
         self._routes: list[_Route] = []
         self._routes_by_type: dict[EventType, list[_Route]] = {}
@@ -46,6 +48,8 @@ class Dispatcher:
         self._task_pool = task_pool if task_pool is not None else set()
         self.storage: FSMStorage = storage if storage is not None else MemoryStorage()
         self.fsm_strategy = fsm_strategy
+        limit = RuntimeProfile.auto().max_concurrency if max_concurrency is None else int(max_concurrency)
+        self._semaphore: asyncio.Semaphore | None = asyncio.Semaphore(limit) if limit > 0 else None
         self._waiters: dict[WaiterKey, list[tuple[Filter | None, asyncio.Future[Context]]]] = {}
 
     def register_waiter(
@@ -126,7 +130,11 @@ class Dispatcher:
 
     async def _run_safe(self, chain: NextHandler, ctx: Context) -> None:
         try:
-            await chain(ctx)
+            if self._semaphore is not None:
+                async with self._semaphore:
+                    await chain(ctx)
+            else:
+                await chain(ctx)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

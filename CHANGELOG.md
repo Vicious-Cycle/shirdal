@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.1.4] - 2026-11-30
+
+### Added
+- **Full Bot API 9.1–10.5 Coverage (`BotAPIAdapter`):** Added typed methods for `get_me()` (`BotFullInfo` caching), `get_my_star_balance()`, `send_checklist()`, `edit_message_checklist()`, `approve_suggested_post()`, `decline_suggested_post()`, `get_managed_bot_token()`, `replace_managed_bot_token()`, `save_prepared_keyboard_button()`, `send_poll()` (Mighty Polls), `answer_guest_query()`, `send_live_photo()`, `delete_message_reaction()`, `delete_all_message_reactions()`, `answer_chat_join_request_query()`, `send_chat_join_request_web_app()`, `send_widget()`, `send_shared_widget()`, `answer_widget_query()`, `edit_message_widget_data()`, `edit_shared_widget_data()`, `get_unique_gift()`, and `delete_business_account_gift()`, plus `guest_message` update normalization.
+
+### Removed
+- Removed legacy unused `src/shirdal/mtproto/tl_types.py` (Layer 195 hand-written packers).
+
+### Changed
+- **Packaging:** Updated minimum versions of PyPI dependencies in `pyproject.toml` (including security-patched `aiomysql>=0.3.2`, `redis>=8.2.0`, `telethon>=1.46.0`, `cryptography>=50.0.2`, `uvloop>=0.23.0`, `msgspec>=0.22.0`, and dev tools) while keeping `requires-python >= 3.11` and `shircrypt>=1.1.0` unchanged.
+
 ## [1.1.3] - 2026-11-30
 
 ### Changed

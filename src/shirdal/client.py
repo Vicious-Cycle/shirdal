@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import sys
 import time
@@ -318,6 +319,9 @@ class Shirdal:
                     self.plugins.watch_loop(self._reload_interval)
                 )
         self.scheduler.start()
+        gc.collect()
+        if hasattr(gc, "freeze"):
+            gc.freeze()
 
     async def stop(self) -> None:
         self._running = False

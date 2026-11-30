@@ -243,7 +243,7 @@ class AuthKey:
                 )
             except ValueError as exc:
                 raise MTProtoCryptoError(str(exc)) from exc
-        inner = struct.pack("<qQqIi", salt, session_id, msg_id, seq_no, len(body)) + body
+        inner = struct.pack("<qQqII", salt, session_id, msg_id, seq_no, len(body)) + body
         return self.encrypt_packet(inner, from_client=from_client)
 
     def decrypt_wire_message(
@@ -261,7 +261,7 @@ class AuthKey:
         padded = self.decrypt_packet(packet, from_client=from_client)
         if len(padded) < 32:
             raise MTProtoCryptoError("Decrypted MTProto wire payload too short")
-        salt, session_id, msg_id, seq_no, msg_len = struct.unpack_from("<qQqIi", padded, 0)
+        salt, session_id, msg_id, seq_no, msg_len = struct.unpack_from("<qQqII", padded, 0)
         if 32 + msg_len > len(padded):
             raise MTProtoCryptoError("Invalid inner msg_len in MTProto packet")
         return salt, session_id, msg_id, seq_no, padded[32 : 32 + msg_len]
@@ -290,6 +290,34 @@ def rsa_encrypt_raw(data: bytes, n: int, e: int) -> bytes:
     return c.to_bytes(256, "big")
 
 
+def _is_prime_u64(n: int) -> bool:
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n == p:
+            return True
+        if n % p == 0:
+            return False
+    d = n - 1
+    s = 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
+        if a % n == 0:
+            continue
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
 def factorize_pq(pq: int) -> tuple[int, int]:
     """Factorize a 64-bit semiprime pq into (p, q) with p <= q using Pollard's rho."""
     if _use_shircrypt() and hasattr(_shircrypt, "factorize_pq") and 1 < pq < (1 << 64):
@@ -301,6 +329,8 @@ def factorize_pq(pq: int) -> tuple[int, int]:
         raise MTProtoCryptoError(f"Invalid pq: {pq}")
     if pq % 2 == 0:
         return (2, pq // 2) if 2 <= pq // 2 else (pq // 2, 2)
+    if _is_prime_u64(pq):
+        raise MTProtoCryptoError(f"Invalid pq (prime, not composite): {pq}")
 
     rng = random.Random(0x5348495244414C)
     while True:

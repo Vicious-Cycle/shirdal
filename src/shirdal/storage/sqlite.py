@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from shirdal._fs import secure_file
+from shirdal.core.runtime import RuntimeProfile
 from shirdal.engine.fsm import FSMKey
 from shirdal.storage.base import CachedChat
 
@@ -15,8 +16,18 @@ from shirdal.storage.base import CachedChat
 class SQLiteStorage:
     """Tuned WAL-mode SQLite storage with L1 in-memory cache for FSM and chats."""
 
-    def __init__(self, db_path: str | Path = "shirdal.db") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "shirdal.db",
+        *,
+        low_memory: bool | None = None,
+        cache_kb: int | None = None,
+        mmap_bytes: int | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
+        profile = RuntimeProfile.for_tier("low") if low_memory else RuntimeProfile.auto()
+        self._cache_kb = int(cache_kb) if cache_kb is not None else profile.sqlite_cache_kb
+        self._mmap_bytes = int(mmap_bytes) if mmap_bytes is not None else profile.sqlite_mmap_bytes
         self._lock = asyncio.Lock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._apply_pragmas()
@@ -31,8 +42,8 @@ class SQLiteStorage:
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.execute("PRAGMA temp_store=MEMORY;")
-        self._conn.execute("PRAGMA cache_size=-32000;")
-        self._conn.execute("PRAGMA mmap_size=268435456;")
+        self._conn.execute(f"PRAGMA cache_size={self._cache_kb};")
+        self._conn.execute(f"PRAGMA mmap_size={self._mmap_bytes};")
 
     def _init_schema(self) -> None:
         with self._conn:

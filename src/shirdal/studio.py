@@ -313,75 +313,103 @@ class ShirdalStudio:
         return ctype, target.read_bytes()
 
     async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        max_body_bytes = 1_048_576
         try:
-            raw_hdr = await reader.readuntil(b"\r\n\r\n")
-        except Exception:
-            writer.close()
-            return
+            try:
+                raw_hdr = await reader.readuntil(b"\r\n\r\n")
+            except Exception:
+                return
 
-        head_text = raw_hdr.decode("latin-1", errors="replace")
-        lines = head_text.split("\r\n")
-        if not lines or " " not in lines[0]:
-            writer.close()
-            return
-        method, raw_path, *_ = lines[0].split(" ")
-        path = raw_path.split("?", 1)[0]
-        content_len = 0
-        for line in lines[1:]:
-            if line.lower().startswith("content-length:"):
-                content_len = int(line.split(":", 1)[1].strip())
-        body = await reader.readexactly(content_len) if content_len > 0 else b""
+            head_text = raw_hdr.decode("latin-1", errors="replace")
+            lines = head_text.split("\r\n")
+            if not lines or " " not in lines[0]:
+                return
+            method, raw_path, *_ = lines[0].split(" ")
+            path = raw_path.split("?", 1)[0]
 
-        status = "200 OK"
-        ctype = "application/json; charset=utf-8"
-        resp_body: bytes
+            status = "200 OK"
+            ctype = "application/json; charset=utf-8"
+            resp_body: bytes
 
-        if method == "GET" and path == "/":
-            asset = self._read_static("index.html")
-            if asset is not None:
-                ctype, resp_body = asset
+            content_len = 0
+            bad_content_length = False
+            for line in lines[1:]:
+                if line.lower().startswith("content-length:"):
+                    try:
+                        content_len = int(line.split(":", 1)[1].strip())
+                        if content_len < 0:
+                            bad_content_length = True
+                    except ValueError:
+                        bad_content_length = True
+                    break
+
+            if bad_content_length:
+                status = "400 Bad Request"
+                resp_body = json.dumps({"error": "Invalid Content-Length"}).encode("utf-8")
+            elif content_len > max_body_bytes:
+                status = "413 Payload Too Large"
+                resp_body = json.dumps({"error": "Request body too large"}).encode("utf-8")
             else:
-                status = "404 Not Found"
-                resp_body = b"Studio UI not found"
-        elif method == "GET" and path.startswith("/studio_ui/"):
-            asset = self._read_static(path.removeprefix("/studio_ui/"))
-            if asset is not None:
-                ctype, resp_body = asset
-            else:
-                status = "404 Not Found"
-                resp_body = b"Asset not found"
-        elif method == "GET" and path == "/api/routes":
-            resp_body = json.dumps({"routes": self.get_routes()}, ensure_ascii=False).encode("utf-8")
-        elif method == "GET" and path == "/api/metrics":
-            resp_body = json.dumps(self.metrics.snapshot(), ensure_ascii=False).encode("utf-8")
-        elif method == "GET" and path == "/api/poll":
-            resp_body = json.dumps({"outputs": self.pop_async_outputs()}, ensure_ascii=False).encode("utf-8")
-        elif method == "GET" and path == "/metrics":
-            ctype = "text/plain; version=0.0.4; charset=utf-8"
-            resp_body = self._prom.render(self.metrics).encode("utf-8")
-        elif method == "POST" and path == "/api/simulate":
-            req = json.loads(body.decode("utf-8") or "{}")
-            outputs = await self.simulate(
-                chat_id=int(req.get("chat_id", 1001)),
-                user_id=int(req.get("user_id", 1001)),
-                chat_type=str(req.get("chat_type", "private")),
-                is_outgoing=bool(req.get("is_outgoing", False)),
-                text=str(req.get("text", "")),
-                callback_data=req.get("callback_data"),
-                message_id=int(req.get("message_id", 1)),
-                reply_to_id=req.get("reply_to_id"),
-            )
-            resp_body = json.dumps({"outputs": outputs}, ensure_ascii=False).encode("utf-8")
-        else:
-            status = "404 Not Found"
-            resp_body = json.dumps({"error": "Not found"}).encode("utf-8")
+                try:
+                    body = await reader.readexactly(content_len) if content_len > 0 else b""
+                except asyncio.IncompleteReadError:
+                    status = "400 Bad Request"
+                    resp_body = json.dumps({"error": "Incomplete request body"}).encode("utf-8")
+                else:
+                    if method == "GET" and path == "/":
+                        asset = self._read_static("index.html")
+                        if asset is not None:
+                            ctype, resp_body = asset
+                        else:
+                            status = "404 Not Found"
+                            resp_body = b"Studio UI not found"
+                    elif method == "GET" and path.startswith("/studio_ui/"):
+                        asset = self._read_static(path.removeprefix("/studio_ui/"))
+                        if asset is not None:
+                            ctype, resp_body = asset
+                        else:
+                            status = "404 Not Found"
+                            resp_body = b"Asset not found"
+                    elif method == "GET" and path == "/api/routes":
+                        resp_body = json.dumps({"routes": self.get_routes()}, ensure_ascii=False).encode("utf-8")
+                    elif method == "GET" and path == "/api/metrics":
+                        resp_body = json.dumps(self.metrics.snapshot(), ensure_ascii=False).encode("utf-8")
+                    elif method == "GET" and path == "/api/poll":
+                        resp_body = json.dumps({"outputs": self.pop_async_outputs()}, ensure_ascii=False).encode("utf-8")
+                    elif method == "GET" and path == "/metrics":
+                        ctype = "text/plain; version=0.0.4; charset=utf-8"
+                        resp_body = self._prom.render(self.metrics).encode("utf-8")
+                    elif method == "POST" and path == "/api/simulate":
+                        try:
+                            req = json.loads(body.decode("utf-8") or "{}")
+                            if not isinstance(req, dict):
+                                raise ValueError("JSON body must be an object")
+                            reply_to_raw = req.get("reply_to_id")
+                            outputs = await self.simulate(
+                                chat_id=int(req.get("chat_id", 1001)),
+                                user_id=int(req.get("user_id", 1001)),
+                                chat_type=str(req.get("chat_type", "private")),
+                                is_outgoing=bool(req.get("is_outgoing", False)),
+                                text=str(req.get("text", "")),
+                                callback_data=req.get("callback_data"),
+                                message_id=int(req.get("message_id", 1)),
+                                reply_to_id=int(reply_to_raw) if reply_to_raw is not None else None,
+                            )
+                            resp_body = json.dumps({"outputs": outputs}, ensure_ascii=False).encode("utf-8")
+                        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                            status = "400 Bad Request"
+                            resp_body = json.dumps({"error": f"Invalid simulation payload: {exc}"}).encode("utf-8")
+                    else:
+                        status = "404 Not Found"
+                        resp_body = json.dumps({"error": "Not found"}).encode("utf-8")
 
-        hdr = (
-            f"HTTP/1.1 {status}\r\n"
-            f"Content-Type: {ctype}\r\n"
-            f"Content-Length: {len(resp_body)}\r\n"
-            f"Connection: close\r\n\r\n"
-        ).encode("ascii")
-        writer.write(hdr + resp_body)
-        await writer.drain()
-        writer.close()
+            hdr = (
+                f"HTTP/1.1 {status}\r\n"
+                f"Content-Type: {ctype}\r\n"
+                f"Content-Length: {len(resp_body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(hdr + resp_body)
+            await writer.drain()
+        finally:
+            writer.close()
