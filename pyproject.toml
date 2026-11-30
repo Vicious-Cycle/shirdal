@@ -21,7 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Framework :: AsyncIO",
 ]
-dependencies = ["shircrypt>=1.1.0"]
+dependencies = ["shircrypt>=1.1.0; sys_platform != 'android'"]
 
 [project.urls]
 Homepage = "https://github.com/Vicious-Cycle/shirdal"
