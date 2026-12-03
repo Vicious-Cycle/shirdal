@@ -260,6 +260,10 @@ class Context:
         return self.message.id
 
     @property
+    def chat(self) -> ChatRef:
+        return self.message.chat
+
+    @property
     def chat_id(self) -> int:
         return self.message.chat.id
 

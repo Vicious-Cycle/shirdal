@@ -103,8 +103,9 @@ class MultiBot:
             await self.stop_all()
 
     async def stop_all(self) -> None:
-        for name in list(self._bots.keys()):
-            await self.stop_account(name)
+        names = list(self._bots.keys())
+        if names:
+            await asyncio.gather(*(self.stop_account(name) for name in names), return_exceptions=True)
 
     def run(self) -> None:
         if self._use_uvloop:

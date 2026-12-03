@@ -319,9 +319,11 @@ class Shirdal:
                     self.plugins.watch_loop(self._reload_interval)
                 )
         self.scheduler.start()
-        gc.collect()
-        if hasattr(gc, "freeze"):
-            gc.freeze()
+        if not getattr(Shirdal, "_gc_frozen_once", False):
+            Shirdal._gc_frozen_once = True
+            gc.collect()
+            if hasattr(gc, "freeze"):
+                gc.freeze()
 
     async def stop(self) -> None:
         self._running = False
