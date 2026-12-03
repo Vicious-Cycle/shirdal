@@ -202,6 +202,7 @@ class AntiFloodAdapter:
         reply_to: int | None = None,
         parse_mode: str | None = "html",
         progress: Any = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         return await self._execute(
             chat_id,
@@ -212,6 +213,7 @@ class AntiFloodAdapter:
                 reply_to=reply_to,
                 parse_mode=parse_mode,
                 progress=progress,
+                **kwargs,
             ),
         )
 
@@ -241,11 +243,12 @@ class AntiFloodAdapter:
         *,
         destination: str | Path | None = None,
         progress: Any = None,
+        **kwargs: Any,
     ) -> Path | bytes:
         return await self._execute(
             message.chat.id,
             lambda: self.inner.download_media(
-                message, destination=destination, progress=progress
+                message, destination=destination, progress=progress, **kwargs
             ),
         )
 

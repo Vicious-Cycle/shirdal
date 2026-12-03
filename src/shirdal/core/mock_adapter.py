@@ -155,7 +155,9 @@ class MockAdapter:
         reply_to: int | None = None,
         parse_mode: str | None = "html",
         progress: Any = None,
+        **kwargs: Any,
     ) -> MessageEvent:
+        del kwargs
         self._maybe_raise_flood()
         if progress is not None:
             await progress(len(self._mock_media_bytes), len(self._mock_media_bytes))
@@ -207,7 +209,9 @@ class MockAdapter:
         *,
         destination: str | Path | None = None,
         progress: Any = None,
+        **kwargs: Any,
     ) -> Path | bytes:
+        del kwargs
         self._maybe_raise_flood()
         if progress is not None:
             await progress(len(self._mock_media_bytes), len(self._mock_media_bytes))

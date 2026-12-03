@@ -107,6 +107,14 @@ class TransportAdapter(Protocol):
         reply_to: int | None = None,
         parse_mode: str | None = "html",
         progress: Any = None,
+        media_type: str | None = None,
+        thumbnail: str | Path | bytes | None = None,
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        supports_streaming: bool | None = None,
+        title: str | None = None,
+        performer: str | None = None,
     ) -> MessageEvent: ...
 
     async def send_album(
@@ -125,6 +133,7 @@ class TransportAdapter(Protocol):
         *,
         destination: str | Path | None = None,
         progress: Any = None,
+        thumbnail: bool = False,
     ) -> Path | bytes: ...
 
     async def send_reaction(

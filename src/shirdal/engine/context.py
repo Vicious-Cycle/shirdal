@@ -408,6 +408,14 @@ class Context:
         parse_mode: str | None = "html",
         progress: ProgressCallback | None = None,
         progress_interval: float = 1.5,
+        media_type: str | None = None,
+        thumbnail: str | Path | bytes | None = None,
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        supports_streaming: bool | None = None,
+        title: str | None = None,
+        performer: str | None = None,
     ) -> Context:
         tracker = (
             ProgressTracker(progress, min_interval=progress_interval).report
@@ -421,6 +429,14 @@ class Context:
             reply_to=self.message.id,
             parse_mode=parse_mode,
             progress=tracker,
+            media_type=media_type,
+            thumbnail=thumbnail,
+            duration=duration,
+            width=width,
+            height=height,
+            supports_streaming=supports_streaming,
+            title=title,
+            performer=performer,
         )
         if auto_delete is not None and auto_delete >= 0:
             self._schedule_delete(sent.id, auto_delete)
@@ -455,12 +471,113 @@ class Context:
             for m in sent_list
         ]
 
+    async def reply_photo(
+        self,
+        photo: str | Path | bytes,
+        *,
+        caption: str | None = None,
+        auto_delete: float | None = None,
+        parse_mode: str | None = "html",
+        progress: ProgressCallback | None = None,
+        progress_interval: float = 1.5,
+    ) -> Context:
+        return await self.reply_media(
+            photo,
+            caption=caption,
+            auto_delete=auto_delete,
+            parse_mode=parse_mode,
+            progress=progress,
+            progress_interval=progress_interval,
+            media_type="photo",
+        )
+
+    async def reply_video(
+        self,
+        video: str | Path | bytes,
+        *,
+        caption: str | None = None,
+        auto_delete: float | None = None,
+        parse_mode: str | None = "html",
+        progress: ProgressCallback | None = None,
+        progress_interval: float = 1.5,
+        thumbnail: str | Path | bytes | None = None,
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        supports_streaming: bool = True,
+    ) -> Context:
+        return await self.reply_media(
+            video,
+            caption=caption,
+            auto_delete=auto_delete,
+            parse_mode=parse_mode,
+            progress=progress,
+            progress_interval=progress_interval,
+            media_type="video",
+            thumbnail=thumbnail,
+            duration=duration,
+            width=width,
+            height=height,
+            supports_streaming=supports_streaming,
+        )
+
+    async def reply_audio(
+        self,
+        audio: str | Path | bytes,
+        *,
+        caption: str | None = None,
+        auto_delete: float | None = None,
+        parse_mode: str | None = "html",
+        progress: ProgressCallback | None = None,
+        progress_interval: float = 1.5,
+        thumbnail: str | Path | bytes | None = None,
+        duration: int | None = None,
+        title: str | None = None,
+        performer: str | None = None,
+    ) -> Context:
+        return await self.reply_media(
+            audio,
+            caption=caption,
+            auto_delete=auto_delete,
+            parse_mode=parse_mode,
+            progress=progress,
+            progress_interval=progress_interval,
+            media_type="audio",
+            thumbnail=thumbnail,
+            duration=duration,
+            title=title,
+            performer=performer,
+        )
+
+    async def reply_document(
+        self,
+        document: str | Path | bytes,
+        *,
+        caption: str | None = None,
+        auto_delete: float | None = None,
+        parse_mode: str | None = "html",
+        progress: ProgressCallback | None = None,
+        progress_interval: float = 1.5,
+        thumbnail: str | Path | bytes | None = None,
+    ) -> Context:
+        return await self.reply_media(
+            document,
+            caption=caption,
+            auto_delete=auto_delete,
+            parse_mode=parse_mode,
+            progress=progress,
+            progress_interval=progress_interval,
+            media_type="document",
+            thumbnail=thumbnail,
+        )
+
     async def download(
         self,
         destination: str | Path | None = None,
         *,
         progress: ProgressCallback | None = None,
         progress_interval: float = 1.5,
+        thumbnail: bool = False,
     ) -> Path | bytes:
         tracker = (
             ProgressTracker(progress, min_interval=progress_interval).report
@@ -468,7 +585,24 @@ class Context:
             else None
         )
         return await self.adapter.download_media(
-            self.message, destination=destination, progress=tracker
+            self.message,
+            destination=destination,
+            progress=tracker,
+            thumbnail=thumbnail,
+        )
+
+    async def download_thumbnail(
+        self,
+        destination: str | Path | None = None,
+        *,
+        progress: ProgressCallback | None = None,
+        progress_interval: float = 1.5,
+    ) -> Path | bytes:
+        return await self.download(
+            destination=destination,
+            progress=progress,
+            progress_interval=progress_interval,
+            thumbnail=True,
         )
 
     async def react(self, emoji: str | None) -> None:

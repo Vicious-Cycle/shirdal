@@ -1074,6 +1074,14 @@ class BotAPIAdapter:
         reply_to: int | None = None,
         parse_mode: str | None = "html",
         progress: Any = None,
+        media_type: str | None = None,
+        thumbnail: str | Path | bytes | None = None,
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        supports_streaming: bool | None = None,
+        title: str | None = None,
+        performer: str | None = None,
     ) -> MessageEvent:
         del progress
         payload: dict[str, Any] = {"chat_id": chat_id}
@@ -1084,17 +1092,51 @@ class BotAPIAdapter:
             payload["parse_mode"] = pm
         if reply_to is not None:
             payload["reply_parameters"] = {"message_id": reply_to}
+        if duration is not None:
+            payload["duration"] = duration
+        if width is not None:
+            payload["width"] = width
+        if height is not None:
+            payload["height"] = height
+        if supports_streaming is not None:
+            payload["supports_streaming"] = supports_streaming
+        if title is not None:
+            payload["title"] = title
+        if performer is not None:
+            payload["performer"] = performer
+
+        files: dict[str, tuple[str, bytes, str]] = {}
+        if thumbnail is not None:
+            if isinstance(thumbnail, bytes):
+                files["thumbnail"] = ("thumbnail.jpg", thumbnail, "image/jpeg")
+            else:
+                tp = Path(str(thumbnail))
+                if tp.exists() and tp.is_file():
+                    tmime = mimetypes.guess_type(tp.name)[0] or "image/jpeg"
+                    files["thumbnail"] = (tp.name, tp.read_bytes(), tmime)
+                else:
+                    payload["thumbnail"] = str(thumbnail)
+
+        type_map = {
+            "photo": ("sendPhoto", "photo"),
+            "video": ("sendVideo", "video"),
+            "audio": ("sendAudio", "audio"),
+            "document": ("sendDocument", "document"),
+        }
 
         if isinstance(media, bytes):
-            files = {"document": ("file.bin", media, "application/octet-stream")}
-            res = await self._call("sendDocument", payload, files=files, timeout=120.0)
+            method, field = type_map.get(media_type or "document", ("sendDocument", "document"))
+            files[field] = ("file.bin", media, "application/octet-stream")
+            res = await self._call(method, payload, files=files, timeout=120.0)
             return self._normalize_message(res)
 
         path_str = str(media)
         p = Path(path_str)
         if p.exists() and p.is_file():
             mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-            if mime.startswith("image/"):
+            if media_type in type_map:
+                method, field = type_map[media_type]
+            elif mime.startswith("image/"):
                 method, field = "sendPhoto", "photo"
             elif mime.startswith("video/"):
                 method, field = "sendVideo", "video"
@@ -1102,12 +1144,13 @@ class BotAPIAdapter:
                 method, field = "sendAudio", "audio"
             else:
                 method, field = "sendDocument", "document"
-            files = {field: (p.name, p.read_bytes(), mime)}
+            files[field] = (p.name, p.read_bytes(), mime)
             res = await self._call(method, payload, files=files, timeout=120.0)
             return self._normalize_message(res)
 
-        payload["document"] = path_str
-        res = await self._call("sendDocument", payload, timeout=120.0)
+        method, field = type_map.get(media_type or "document", ("sendDocument", "document"))
+        payload[field] = path_str
+        res = await self._call(method, payload, files=files or None, timeout=120.0)
         return self._normalize_message(res)
 
     async def send_album(
@@ -1170,12 +1213,21 @@ class BotAPIAdapter:
         *,
         destination: str | Path | None = None,
         progress: Any = None,
+        thumbnail: bool = False,
     ) -> Path | bytes:
         del progress
-        if message.media is None or not message.media.file_id:
-            raise AdapterError("Message has no downloadable Bot API file_id")
+        if thumbnail:
+            raw_media = getattr(message.media, "raw", None) or {}
+            thumb_obj = raw_media.get("thumbnail") or raw_media.get("thumb") or {}
+            file_id = thumb_obj.get("file_id") if isinstance(thumb_obj, dict) else None
+            if not file_id:
+                raise AdapterError("Message has no downloadable thumbnail")
+        else:
+            if message.media is None or not message.media.file_id:
+                raise AdapterError("Message has no downloadable Bot API file_id")
+            file_id = message.media.file_id
 
-        file_info = await self._call("getFile", {"file_id": message.media.file_id})
+        file_info = await self._call("getFile", {"file_id": file_id})
         remote_path = file_info.get("file_path")
         if not remote_path:
             raise AdapterError("Bot API getFile did not return file_path")
