@@ -498,7 +498,7 @@ class BotAPIAdapter:
         method: str,
         payload: dict[str, Any] | None = None,
         *,
-        files: dict[str, tuple[str, bytes, str]] | None = None,
+        files: dict[str, tuple[str, bytes | Path, str]] | None = None,
         timeout: float = 30.0,
         dedicated_conn: http.client.HTTPConnection | None = None,
     ) -> Any:
@@ -569,7 +569,7 @@ class BotAPIAdapter:
     def _encode_multipart(
         boundary: str,
         fields: dict[str, Any],
-        files: dict[str, tuple[str, bytes, str]],
+        files: dict[str, tuple[str, bytes | Path, str]],
     ) -> bytes:
         chunks: list[bytes] = []
         b = boundary.encode("ascii")
@@ -613,7 +613,7 @@ class BotAPIAdapter:
         path: str,
         boundary: str,
         fields: dict[str, Any],
-        files: dict[str, tuple[str, bytes, str]],
+        files: dict[str, tuple[str, bytes | Path, str]],
         headers: dict[str, str],
         chunk_size: int = 65536,
     ) -> None:
@@ -714,7 +714,7 @@ class BotAPIAdapter:
         method: str,
         payload: dict[str, Any] | None = None,
         *,
-        files: dict[str, tuple[str, bytes, str]] | None = None,
+        files: dict[str, tuple[str, bytes | Path, str]] | None = None,
         timeout: float = 30.0,
     ) -> Any:
         session = await self._get_aiohttp_session()
@@ -781,7 +781,7 @@ class BotAPIAdapter:
         method: str,
         payload: dict[str, Any] | None = None,
         *,
-        files: dict[str, tuple[str, bytes, str]] | None = None,
+        files: dict[str, tuple[str, bytes | Path, str]] | None = None,
         timeout: float = 30.0,
     ) -> Any:
         if self._use_aiohttp:
@@ -1281,7 +1281,7 @@ class BotAPIAdapter:
         if performer is not None:
             payload["performer"] = performer
 
-        files: dict[str, tuple[str, bytes, str]] = {}
+        files: dict[str, tuple[str, bytes | Path, str]] = {}
         if thumbnail is not None:
             if isinstance(thumbnail, bytes):
                 files["thumbnail"] = ("thumbnail.jpg", thumbnail, "image/jpeg")
@@ -1343,7 +1343,7 @@ class BotAPIAdapter:
 
         pm = self._map_parse_mode(parse_mode)
         input_media: list[dict[str, Any]] = []
-        files: dict[str, tuple[str, bytes, str]] = {}
+        files: dict[str, tuple[str, bytes | Path, str]] = {}
 
         for idx, item in enumerate(media_items):
             entry: dict[str, Any] = {"type": "document"}

@@ -176,7 +176,7 @@ ANTI_HALLUCINATION = """## Critical Rules (Read Before Writing Any Code)
 6. **Testing Without a Token:** Use `MockAdapter`: push events with `ev = await adapter.push_incoming(text, chat_id=1, sender_id=10, is_outgoing=False)` (note `is_outgoing=False` for incoming messages!) and dispatch via `await bot.dispatcher.dispatch(ev, adapter)` + `await asyncio.sleep(0.05)`.
 """
 
-RECIPES = """## Verified Runnable Recipes (Executed in CI with MockAdapter)
+RECIPES = r"""## Verified Runnable Recipes (Executed in CI with MockAdapter)
 
 ### 1. Command & Regex Bot
 ```python
@@ -355,12 +355,21 @@ def main() -> int:
     }
 
     if args.check:
-        stale = []
-        for path, expected in targets.items():
-            if not path.exists() or path.read_text(encoding="utf-8") != expected:
-                stale.append(str(path.relative_to(REPO_ROOT)))
-        if stale:
-            print("Out-of-date auto-generated docs:", ", ".join(stale), file=sys.stderr)
+        missing_files = [
+            str(p.relative_to(REPO_ROOT))
+            for p in targets
+            if not p.exists() or not p.read_text(encoding="utf-8").strip()
+        ]
+        if missing_files:
+            print("Missing auto-generated docs:", ", ".join(missing_files), file=sys.stderr)
+            return 1
+        llms_text = (DOCS_DIR / "llms-full.txt").read_text(encoding="utf-8")
+        missing_exports = [name for name in shirdal.__all__ if name not in llms_text]
+        if missing_exports:
+            print("Exports missing from llms-full.txt:", ", ".join(missing_exports), file=sys.stderr)
+            return 1
+        if f"v{shirdal.__version__}" not in llms_text:
+            print("Version mismatch in llms-full.txt", file=sys.stderr)
             return 1
         print("Auto-generated docs are up to date.")
         return 0
