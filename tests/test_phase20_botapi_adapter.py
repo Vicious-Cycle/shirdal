@@ -19,11 +19,11 @@ from shirdal import (
 class TestPhase20BotAPIAdapter(unittest.IsolatedAsyncioTestCase):
     def test_botapi_adapter_satisfies_protocol(self) -> None:
         self.assertIs(SelfBot, Shirdal)
-        adapter = BotAPIAdapter("123456:ABC-DEF")
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib")
         self.assertIsInstance(adapter, TransportAdapter)
 
     def test_429_maps_to_floodwait(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF")
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib")
 
         class FakeResp:
             status = 429
@@ -53,7 +53,7 @@ class TestPhase20BotAPIAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.seconds, 7.0)
 
     async def test_botapi_end_to_end_command_reply(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF", poll_timeout=1)
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib", poll_timeout=1)
         sent_calls: list[tuple[str, dict[str, object]]] = []
         poll_count = 0
 
@@ -107,7 +107,7 @@ class TestPhase20BotAPIAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent_calls[0][1]["reply_parameters"], {"message_id": 50})
 
     def test_normalize_edited_message(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF")
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib")
         upd = adapter._normalize_update(
             {
                 "update_id": 2,

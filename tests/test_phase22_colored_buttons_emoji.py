@@ -136,7 +136,7 @@ class TestPhase22ColoredButtonsAndPremiumEmoji(unittest.IsolatedAsyncioTestCase)
             custom_emoji("")
 
     async def test_end_to_end_send_colored_buttons_and_premium_emoji(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF", poll_timeout=1)
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib", poll_timeout=1)
         sent_payloads: list[dict[str, object]] = []
         poll_idx = 0
 

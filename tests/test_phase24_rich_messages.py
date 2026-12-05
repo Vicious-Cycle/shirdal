@@ -73,7 +73,7 @@ class TestPhase24RichMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rich_thinking("در حال بررسی..."), {"type": "thinking", "text": "در حال بررسی..."})
 
     async def test_rich_message_send_stream_and_edit_end_to_end(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF", poll_timeout=1)
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib", poll_timeout=1)
         calls: list[tuple[str, dict[str, object]]] = []
         poll_idx = 0
 

@@ -35,7 +35,7 @@ class TestPhase21CallbacksAndCLI(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_callback_query_flow_and_reply_markup(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF", poll_timeout=1)
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib", poll_timeout=1)
         calls: list[tuple[str, dict[str, object]]] = []
         poll_idx = 0
 

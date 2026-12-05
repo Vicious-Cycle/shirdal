@@ -60,7 +60,7 @@ class TestPhase23EphemeralStreamTagsWebhook(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_ephemeral_messages_and_ai_draft_streaming(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF", poll_timeout=1)
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib", poll_timeout=1)
         calls: list[tuple[str, dict[str, object]]] = []
         poll_idx = 0
 
@@ -140,7 +140,7 @@ class TestPhase23EphemeralStreamTagsWebhook(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tag_payload, {"chat_id": -100500, "user_id": 777, "tag": "VIP"})
 
     async def test_topics_settings_and_ephemeral_edit_delete(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF", poll_timeout=1)
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib", poll_timeout=1)
         calls: list[tuple[str, dict[str, object]]] = []
 
         def fake_request(method: str, payload=None, **_kwargs):
@@ -182,7 +182,7 @@ class TestPhase23EphemeralStreamTagsWebhook(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_zero_dep_webhook_server_end_to_end(self) -> None:
-        adapter = BotAPIAdapter("123456:ABC-DEF", poll_timeout=1)
+        adapter = BotAPIAdapter("123456:ABC-DEF", http_backend="stdlib", poll_timeout=1)
         sent: list[dict[str, object]] = []
 
         def fake_request(method: str, payload=None, **_kwargs):
