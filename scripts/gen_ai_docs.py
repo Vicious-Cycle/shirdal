@@ -467,7 +467,7 @@ def build_api_reference_md() -> str:
     return "\n".join([
         "# API Reference",
         "",
-        f"> Auto-generated from `shirdal.__all__` ({len(shirdal.__all__)} public exports).',
+        f"> Auto-generated from `shirdal.__all__` ({len(shirdal.__all__)} public exports).",
         "",
         _render_api_stubs().strip(),
         "",
