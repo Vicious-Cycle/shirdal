@@ -187,6 +187,8 @@ class MTProtoSender:
         on_new_session: Callable[[], None] | None = None,
         on_auth_key: Callable[[], None] | None = None,
         ping_interval: float = 30.0,
+        pong_timeout: float = 15.0,
+        recv_timeout: float | None = None,
         reconnect: bool = True,
         transport_timeout: float = 15.0,
         proxy: Any = None,
@@ -204,6 +206,8 @@ class MTProtoSender:
         self.on_new_session = on_new_session
         self.on_auth_key = on_auth_key
         self.ping_interval = ping_interval
+        self.pong_timeout = pong_timeout
+        self.recv_timeout = recv_timeout if recv_timeout is not None else max(ping_interval * 2.5 + 10.0, 45.0)
         self.reconnect_enabled = reconnect
         self.transport_timeout = transport_timeout
         self.proxy = proxy
@@ -490,12 +494,35 @@ class MTProtoSender:
             w.write_uint(PING_DELAY_DISCONNECT_ID)
             w.write_long(struct.unpack("<q", os.urandom(8))[0])
             w.write_int(int(self.ping_interval * 2.5))
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[bytes] = loop.create_future()
+            msg_id: int | None = None
             try:
-                _, pkt = self.wire.pack_encrypted(w.to_bytes(), content_related=True)
+                payload = w.to_bytes()
+                msg_id, pkt = self.wire.pack_encrypted(payload, content_related=True)
+                self._pending[msg_id] = _Request(
+                    msg_id=msg_id,
+                    seq_no=0,
+                    payload=payload,
+                    future=fut,
+                )
                 await self.transport.send(pkt)
                 self.metrics.bytes_sent += len(pkt)
+                await asyncio.wait_for(fut, timeout=self.pong_timeout)
+            except asyncio.CancelledError:
+                if msg_id is not None:
+                    self._pending.pop(msg_id, None)
+                raise
             except Exception as exc:  # noqa: BLE001
-                _LOG.warning("MTProto keepalive ping failed: %s", exc)
+                if msg_id is not None:
+                    self._pending.pop(msg_id, None)
+                _LOG.warning("MTProto keepalive ping/pong failed: %s", exc)
+                if self._running and self.reconnect_enabled:
+                    try:
+                        await self.transport.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._spawn_reconnect()
 
     # ---------------------------------------------------------------- reconnect
     async def _reconnect(self) -> None:
@@ -524,7 +551,7 @@ class MTProtoSender:
     async def _recv_loop(self) -> None:
         while self._running:
             try:
-                raw_pkt = await self.transport.recv()
+                raw_pkt = await asyncio.wait_for(self.transport.recv(), timeout=self.recv_timeout)
                 self.metrics.bytes_received += len(raw_pkt)
             except asyncio.CancelledError:
                 raise

@@ -63,27 +63,5 @@ markdown_extensions:
 
 nav:
   - Home: index.md
-  - Getting Started: getting-started.md
-  - Core & Adapters:
-      - Bot API 10.5: bot-api.md
-      - Rich Messages: rich-messages.md
-      - Native MTProto 2.0: native-mtproto.md
-      - Hybrid Mode (50MB+): hybrid-mode.md
-  - Routing & FSM:
-      - Routers & Magic Filter F: routing-and-filters.md
-      - FSM, Storage & ctx.ask(): fsm-and-storage.md
-  - Production & Tooling:
-      - Middlewares & Anti-Flood: middleware-and-antiflood.md
-      - Plugins & Scheduler: plugins-and-scheduler.md
-      - MultiBot & Encrypted Storage: multibot-and-storage.md
-      - Testing & CLI: testing-and-cli.md
-      - Webhook & Deployment: webhook-and-deployment.md
-  - Migration & Changelog:
-      - Migrate from aiogram / Pyrogram: migration.md
-      - Changelog: changelog.md
-  - API Reference:
-      - Client, Router & MultiBot: api/client.md
-      - Context & FSM: api/context-fsm.md
-      - Adapters: api/adapters.md
-      - Filters, Guard & Storage: api/guard-storage.md
-  - مستندات فارسی: fa/README.md
+  - AI Context (llms-full.txt): llms-full.txt
+  - LLMs Index (llms.txt): llms.txt

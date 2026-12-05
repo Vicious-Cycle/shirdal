@@ -11,6 +11,10 @@ from shirdal.core.events import ChatAction, ChatRef, MessageEvent, UpdateEvent
 class AdapterError(Exception):
     """Base exception for transport adapter failures."""
 
+    def __init__(self, message: str = "", *, error_code: int | None = None) -> None:
+        self.error_code = error_code
+        super().__init__(message)
+
 
 class FloodWaitError(AdapterError):
     """Raised when Telegram rate-limits a request."""

@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+from shirdal.core.runtime import RuntimeProfile
 from shirdal.core.adapter import AdapterError, DeviceProfile, FloodWaitError
 from shirdal.core.events import (
     ChatAction,
@@ -54,7 +55,7 @@ class TelethonAdapter:
             lang_code=profile.lang_code,
             system_lang_code=profile.system_lang_code,
         )
-        self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue(maxsize=RuntimeProfile.auto().webhook_queue_size)
         self._connected = False
 
         @self._client.on(events.NewMessage())

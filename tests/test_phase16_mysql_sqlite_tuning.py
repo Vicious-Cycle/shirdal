@@ -21,7 +21,7 @@ class _FakeMySQLCursor:
         # Translate MySQL %s placeholders and ON DUPLICATE KEY UPDATE for in-memory test
         if "ON DUPLICATE KEY UPDATE" in q and "shirdal_fsm" in q:
             self._db.execute(
-                "INSERT OR REPLACE INTO shirdal_fsm (chat_id, user_id, state, data, updated_at) VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO shirdal_fsm (chat_id, user_id, topic_id, state, data, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                 params,
             )
             return
@@ -50,7 +50,7 @@ class _FakeMySQLPool:
     def __init__(self) -> None:
         self.db = sqlite3.connect(":memory:")
         self.db.execute(
-            "CREATE TABLE shirdal_fsm (chat_id INT, user_id INT, state TEXT, data TEXT, updated_at REAL, PRIMARY KEY (chat_id, user_id))"
+            "CREATE TABLE shirdal_fsm (chat_id INT, user_id INT, topic_id INT NOT NULL DEFAULT 0, state TEXT, data TEXT, updated_at REAL, PRIMARY KEY (chat_id, user_id, topic_id))"
         )
         self.db.execute(
             "CREATE TABLE shirdal_chat_cache (chat_id INT PRIMARY KEY, chat_type TEXT, title TEXT, username TEXT, extra TEXT, expires_at REAL)"

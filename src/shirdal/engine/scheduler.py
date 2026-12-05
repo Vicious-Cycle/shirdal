@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+logger = logging.getLogger("shirdal.scheduler")
 JobFunc = Callable[..., Awaitable[Any]]
 
 
@@ -48,7 +50,7 @@ class Scheduler:
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    pass
+                    logger.exception("Unhandled exception in scheduled job %r", getattr(job.func, "__name__", job.func))
                 await asyncio.sleep(job.interval)
 
         job.task = asyncio.create_task(_runner())

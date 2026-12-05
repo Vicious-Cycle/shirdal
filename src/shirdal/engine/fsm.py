@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
-FSMKey = tuple[int, int]  # (chat_id, user_id)
+FSMKey = tuple[int, int] | tuple[int, int, int]  # (chat_id, user_id[, topic_id])
 ANY_STATE = "*"
 
 
@@ -29,7 +29,7 @@ def resolve_fsm_key(
     if strategy == FSMStrategy.GLOBAL_USER:
         return (0, user_id)
     if strategy == FSMStrategy.USER_IN_TOPIC and topic_id is not None:
-        return (chat_id ^ (topic_id << 20), user_id)
+        return (chat_id, user_id, topic_id)
     return (chat_id, user_id)
 
 
@@ -71,17 +71,52 @@ class _Record:
 
 
 class MemoryStorage:
-    """Fast in-memory FSM storage with optional per-key TTL expiration."""
+    """Fast in-memory FSM storage with TTL expiration and periodic amortized cleanup."""
 
-    def __init__(self, *, ttl: float | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        ttl: float | None = 3600.0,
+        sweep_interval: float = 60.0,
+        max_records: int | None = 50_000,
+    ) -> None:
         self._records: dict[FSMKey, _Record] = {}
         self.ttl = ttl
+        self.sweep_interval = max(0.01, float(sweep_interval))
+        self.max_records = max_records
+        self._next_sweep_at = time.monotonic() + self.sweep_interval
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def purge_expired(self, now: float | None = None) -> int:
+        """Remove all expired records immediately and return the number removed."""
+        current = time.monotonic() if now is None else now
+        expired = [
+            k
+            for k, rec in self._records.items()
+            if rec.expires_at is not None and rec.expires_at <= current
+        ]
+        for k in expired:
+            self._records.pop(k, None)
+        self._next_sweep_at = current + self.sweep_interval
+        return len(expired)
+
+    def _maybe_sweep(self, now: float) -> None:
+        if self.ttl is not None and now >= self._next_sweep_at:
+            self.purge_expired(now)
+        if self.max_records is not None and len(self._records) > self.max_records:
+            overflow = len(self._records) - self.max_records
+            for old_key in list(self._records.keys())[:overflow]:
+                self._records.pop(old_key, None)
 
     def _get_valid(self, key: FSMKey) -> _Record | None:
+        now = time.monotonic()
+        self._maybe_sweep(now)
         rec = self._records.get(key)
         if rec is None:
             return None
-        if rec.expires_at is not None and rec.expires_at <= time.monotonic():
+        if rec.expires_at is not None and rec.expires_at <= now:
             self._records.pop(key, None)
             return None
         return rec
@@ -101,6 +136,7 @@ class MemoryStorage:
             self._records[key] = rec
         rec.state = state
         self._touch(rec)
+        self._maybe_sweep(time.monotonic())
 
     async def get_data(self, key: FSMKey) -> dict[str, Any]:
         rec = self._get_valid(key)
@@ -113,6 +149,7 @@ class MemoryStorage:
             self._records[key] = rec
         rec.data.update(kwargs)
         self._touch(rec)
+        self._maybe_sweep(time.monotonic())
         return dict(rec.data)
 
     async def clear(self, key: FSMKey) -> None:

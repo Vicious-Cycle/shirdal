@@ -32,7 +32,8 @@ class RedisStorage:
             self._redis = aioredis.from_url(url, decode_responses=True)
 
     def _fsm_key(self, key: FSMKey) -> str:
-        return f"{self.prefix}fsm:{key[0]}:{key[1]}"
+        topic = f":{key[2]}" if len(key) > 2 else ""
+        return f"{self.prefix}fsm:{key[0]}:{key[1]}{topic}"
 
     def _chat_key(self, chat_id: int) -> str:
         return f"{self.prefix}chat:{chat_id}"

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from shirdal._fs import secure_file
+from shirdal.core.runtime import RuntimeProfile
 from shirdal.core.adapter import AdapterError, DeviceProfile, FloodWaitError
 from shirdal.core.events import (
     ChatAction,
@@ -304,7 +305,7 @@ class NativeMTProtoAdapter:
         self._sender = self._make_sender(self.state, main=True)
         self._file_senders: dict[int, MTProtoSender] = {}
         self._file_sender_locks: dict[int, asyncio.Lock] = {}
-        self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue(maxsize=RuntimeProfile.auto().webhook_queue_size)
         self._connected = False
         self._diff_lock = asyncio.Lock()
         self._diff_rerun = False

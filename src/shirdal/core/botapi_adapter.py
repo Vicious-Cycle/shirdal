@@ -5,6 +5,7 @@ import concurrent.futures
 import functools
 import html
 import http.client
+import logging
 import queue
 import json
 import mimetypes
@@ -18,6 +19,15 @@ from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
 from shirdal.core.adapter import AdapterError, FloodWaitError
+
+logger = logging.getLogger("shirdal.botapi")
+_SAFE_RETRY_METHODS = frozenset({
+    "getUpdates", "getMe", "getFile", "getWebhookInfo", "getMyCommands",
+    "getMyName", "getMyDescription", "getMyShortDescription",
+    "getMyDefaultAdministratorRights", "getMyStarBalance", "getAvailableGifts",
+    "getChat", "getChatAdministrators", "getChatMemberCount", "getChatMember",
+    "getUserProfilePhotos",
+})
 from shirdal.core.runtime import RuntimeProfile
 from shirdal.core.events import (
     ChatAction,
@@ -424,7 +434,21 @@ class BotAPIAdapter:
 
         self._poll_timeout = max(1, int(poll_timeout))
         self._allowed_updates = list(
-            allowed_updates or ("message", "edited_message", "channel_post", "edited_channel_post", "callback_query", "inline_query")
+            allowed_updates
+            or (
+                "message",
+                "edited_message",
+                "channel_post",
+                "edited_channel_post",
+                "callback_query",
+                "inline_query",
+                "pre_checkout_query",
+                "shipping_query",
+                "chat_join_request",
+                "message_reaction",
+                "my_chat_member",
+                "chat_member",
+            )
         )
         auto_prof = RuntimeProfile.auto()
         self._pool_size = max(1, int(pool_size if pool_size is not None else auto_prof.http_pool_size))
@@ -446,7 +470,7 @@ class BotAPIAdapter:
         self._pool_lock: asyncio.Lock | None = None
         self._poll_conn: http.client.HTTPConnection | None = None
 
-        self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue(maxsize=auto_prof.webhook_queue_size)
         self._poller_task: asyncio.Task[Any] | None = None
         self._connected = False
         self._offset = 0
@@ -499,8 +523,10 @@ class BotAPIAdapter:
                 conn = self._new_connection(timeout)
             borrowed = True
 
+        can_retry = method in _SAFE_RETRY_METHODS or method.startswith("get")
+        max_attempts = 2 if can_retry else 1
         try:
-            for attempt in range(2):
+            for attempt in range(max_attempts):
                 try:
                     if files:
                         self._send_multipart_streaming(
@@ -514,7 +540,7 @@ class BotAPIAdapter:
                     break
                 except (http.client.HTTPException, OSError):
                     conn.close()
-                    if attempt == 1:
+                    if attempt + 1 >= max_attempts:
                         raise
                     conn = self._new_connection(timeout)
             data = _json_loads(raw)
@@ -532,7 +558,11 @@ class BotAPIAdapter:
             retry_after = params.get("retry_after")
             if status == 429 or retry_after is not None:
                 raise FloodWaitError(float(retry_after or 1), data.get("description"))
-            raise AdapterError(f"Telegram Bot API error ({method}): {data.get('description', status)}")
+            err_code = int(data.get("error_code") or status or 0) or None
+            raise AdapterError(
+                f"Telegram Bot API error ({method}): {data.get('description', status)}",
+                error_code=err_code,
+            )
         return data.get("result")
 
     @staticmethod
@@ -608,7 +638,7 @@ class BotAPIAdapter:
                 + b"\r\n"
             )
 
-        file_segments: list[tuple[bytes, bytes, bytes]] = []
+        file_segments: list[tuple[bytes, bytes | Path, bytes]] = []
         total_len = sum(len(p) for p in prefix_parts)
         for field_name, (filename, content, mime) in files.items():
             head = (
@@ -623,8 +653,9 @@ class BotAPIAdapter:
                 + b"\r\n\r\n"
             )
             tail = b"\r\n"
+            content_len = content.stat().st_size if isinstance(content, Path) else len(content)
             file_segments.append((head, content, tail))
-            total_len += len(head) + len(content) + len(tail)
+            total_len += len(head) + content_len + len(tail)
 
         closing = b"--" + b + b"--\r\n"
         total_len += len(closing)
@@ -639,9 +670,17 @@ class BotAPIAdapter:
             conn.send(p)
         for head, content, tail in file_segments:
             conn.send(head)
-            mv = memoryview(content)
-            for off in range(0, len(content), chunk_size):
-                conn.send(mv[off : off + chunk_size])
+            if isinstance(content, Path):
+                with content.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(chunk_size)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+            else:
+                mv = memoryview(content)
+                for off in range(0, len(content), chunk_size):
+                    conn.send(mv[off : off + chunk_size])
             conn.send(tail)
         conn.send(closing)
 
@@ -693,11 +732,24 @@ class BotAPIAdapter:
                         else str(value)
                     )
                     form.add_field(key, val_str)
-                for field_name, (filename, content, mime) in files.items():
-                    form.add_field(field_name, content, filename=filename, content_type=mime)
-                async with session.post(url, data=form, timeout=req_timeout) as resp:
-                    status = resp.status
-                    raw = await resp.read()
+                opened_handles: list[Any] = []
+                try:
+                    for field_name, (filename, content, mime) in files.items():
+                        if isinstance(content, Path):
+                            fh = content.open("rb")
+                            opened_handles.append(fh)
+                            form.add_field(field_name, fh, filename=filename, content_type=mime)
+                        else:
+                            form.add_field(field_name, content, filename=filename, content_type=mime)
+                    async with session.post(url, data=form, timeout=req_timeout) as resp:
+                        status = resp.status
+                        raw = await resp.read()
+                finally:
+                    for fh in opened_handles:
+                        try:
+                            fh.close()
+                        except OSError:
+                            pass
             else:
                 body = _json_dumps(payload or {})
                 async with session.post(
@@ -717,7 +769,11 @@ class BotAPIAdapter:
             retry_after = params.get("retry_after")
             if status == 429 or retry_after is not None:
                 raise FloodWaitError(float(retry_after or 1), data.get("description"))
-            raise AdapterError(f"Telegram Bot API error ({method}): {data.get('description', status)}")
+            err_code = int(data.get("error_code") or status or 0) or None
+            raise AdapterError(
+                f"Telegram Bot API error ({method}): {data.get('description', status)}",
+                error_code=err_code,
+            )
         return data.get("result")
 
     async def _call(
@@ -783,6 +839,7 @@ class BotAPIAdapter:
         await self._queue.put(None)
 
     async def _poll_loop(self) -> None:
+        backoff = 1.0
         while self._connected:
             try:
                 updates = await asyncio.to_thread(
@@ -796,6 +853,7 @@ class BotAPIAdapter:
                     timeout=float(self._poll_timeout + 10),
                     dedicated_conn=self._poll_conn,
                 )
+                backoff = 1.0
                 if isinstance(updates, list):
                     for upd in updates:
                         upd_id = int(upd.get("update_id", 0))
@@ -808,8 +866,22 @@ class BotAPIAdapter:
                 await asyncio.sleep(exc.seconds)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                await asyncio.sleep(1.0)
+            except AdapterError as exc:
+                if exc.error_code in (401, 409):
+                    logger.error(
+                        "Fatal Bot API polling error (%s): %s. Stopping polling.",
+                        exc.error_code,
+                        exc,
+                    )
+                    self._connected = False
+                    break
+                logger.warning("Bot API polling error: %s (retrying in %.1fs)", exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2.0)
+            except Exception as exc:
+                logger.warning("Unexpected polling error: %s (retrying in %.1fs)", exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2.0)
 
     def _normalize_update(self, upd: dict[str, Any]) -> UpdateEvent | None:
         if "message" in upd:
@@ -887,6 +959,110 @@ class BotAPIAdapter:
                 raw=iq,
             )
             return UpdateEvent(type=EventType.INLINE_QUERY, message=msg, raw=upd)
+        if "pre_checkout_query" in upd:
+            pcq = upd["pre_checkout_query"]
+            from_raw = pcq.get("from") or {}
+            uid = int(from_raw.get("id", 0))
+            sender = UserRef(
+                id=uid,
+                username=from_raw.get("username"),
+                first_name=from_raw.get("first_name"),
+                is_self=self.bot_id is not None and uid == self.bot_id,
+            )
+            msg = MessageEvent(
+                id=0,
+                chat=ChatRef(id=uid, type="private"),
+                sender=sender,
+                text=str(pcq.get("invoice_payload") or ""),
+                raw=pcq,
+            )
+            return UpdateEvent(type=EventType.PRE_CHECKOUT_QUERY, message=msg, raw=upd)
+        if "shipping_query" in upd:
+            sq = upd["shipping_query"]
+            from_raw = sq.get("from") or {}
+            uid = int(from_raw.get("id", 0))
+            sender = UserRef(
+                id=uid,
+                username=from_raw.get("username"),
+                first_name=from_raw.get("first_name"),
+                is_self=self.bot_id is not None and uid == self.bot_id,
+            )
+            msg = MessageEvent(
+                id=0,
+                chat=ChatRef(id=uid, type="private"),
+                sender=sender,
+                text=str(sq.get("invoice_payload") or ""),
+                raw=sq,
+            )
+            return UpdateEvent(type=EventType.SHIPPING_QUERY, message=msg, raw=upd)
+        if "chat_join_request" in upd:
+            cjr = upd["chat_join_request"]
+            chat_raw = cjr.get("chat") or {}
+            from_raw = cjr.get("from") or {}
+            uid = int(from_raw.get("id", 0))
+            sender = UserRef(
+                id=uid,
+                username=from_raw.get("username"),
+                first_name=from_raw.get("first_name"),
+                is_self=self.bot_id is not None and uid == self.bot_id,
+            )
+            msg = MessageEvent(
+                id=0,
+                chat=ChatRef(
+                    id=int(chat_raw.get("id", 0)),
+                    type=str(chat_raw.get("type", "supergroup")),
+                    title=chat_raw.get("title") or chat_raw.get("username"),
+                ),
+                sender=sender,
+                text=str(cjr.get("bio") or ""),
+                raw=cjr,
+            )
+            return UpdateEvent(type=EventType.CHAT_JOIN_REQUEST, message=msg, raw=upd)
+        if "message_reaction" in upd:
+            mr = upd["message_reaction"]
+            chat_raw = mr.get("chat") or {}
+            user_raw = mr.get("user") or {}
+            uid = int(user_raw.get("id", 0))
+            sender = UserRef(
+                id=uid,
+                username=user_raw.get("username"),
+                first_name=user_raw.get("first_name"),
+                is_self=self.bot_id is not None and uid == self.bot_id,
+            ) if user_raw else None
+            msg = MessageEvent(
+                id=int(mr.get("message_id", 0)),
+                chat=ChatRef(
+                    id=int(chat_raw.get("id", 0)),
+                    type=str(chat_raw.get("type", "private")),
+                    title=chat_raw.get("title") or chat_raw.get("username"),
+                ),
+                sender=sender,
+                raw=mr,
+            )
+            return UpdateEvent(type=EventType.MESSAGE_REACTION, message=msg, raw=upd)
+        for member_key in ("my_chat_member", "chat_member"):
+            if member_key in upd:
+                cm = upd[member_key]
+                chat_raw = cm.get("chat") or {}
+                from_raw = cm.get("from") or {}
+                uid = int(from_raw.get("id", 0))
+                sender = UserRef(
+                    id=uid,
+                    username=from_raw.get("username"),
+                    first_name=from_raw.get("first_name"),
+                    is_self=self.bot_id is not None and uid == self.bot_id,
+                ) if from_raw else None
+                msg = MessageEvent(
+                    id=0,
+                    chat=ChatRef(
+                        id=int(chat_raw.get("id", 0)),
+                        type=str(chat_raw.get("type", "private")),
+                        title=chat_raw.get("title") or chat_raw.get("username"),
+                    ),
+                    sender=sender,
+                    raw=cm,
+                )
+                return UpdateEvent(type=EventType.CHAT_MEMBER, message=msg, raw=upd)
         return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
 
     def _normalize_message(self, msg: dict[str, Any]) -> MessageEvent:
@@ -1113,7 +1289,7 @@ class BotAPIAdapter:
                 tp = Path(str(thumbnail))
                 if tp.exists() and tp.is_file():
                     tmime = mimetypes.guess_type(tp.name)[0] or "image/jpeg"
-                    files["thumbnail"] = (tp.name, tp.read_bytes(), tmime)
+                    files["thumbnail"] = (tp.name, tp, tmime)
                 else:
                     payload["thumbnail"] = str(thumbnail)
 
@@ -1144,7 +1320,7 @@ class BotAPIAdapter:
                 method, field = "sendAudio", "audio"
             else:
                 method, field = "sendDocument", "document"
-            files[field] = (p.name, p.read_bytes(), mime)
+            files[field] = (p.name, p, mime)
             res = await self._call(method, payload, files=files, timeout=120.0)
             return self._normalize_message(res)
 
@@ -1191,7 +1367,7 @@ class BotAPIAdapter:
                     elif mime.startswith("audio/"):
                         entry["type"] = "audio"
                     key = f"file_{idx}"
-                    files[key] = (p.name, p.read_bytes(), mime)
+                    files[key] = (p.name, p, mime)
                     entry["media"] = f"attach://{key}"
                 else:
                     entry["media"] = str(item)
@@ -1232,24 +1408,28 @@ class BotAPIAdapter:
         if not remote_path:
             raise AdapterError("Bot API getFile did not return file_path")
 
-        def _download_sync() -> bytes:
+        def _download_sync(dest_path: Path | None) -> Path | bytes:
             conn = self._new_connection(120.0)
             try:
                 conn.request("GET", f"{self._file_path}/{remote_path}")
                 resp = conn.getresponse()
                 if resp.status != 200:
-                    raise AdapterError(f"Failed to download file: HTTP {resp.status}")
-                return resp.read()
+                    raise AdapterError(f"Failed to download file: HTTP {resp.status}", error_code=resp.status)
+                if dest_path is None:
+                    return resp.read()
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                with dest_path.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                return dest_path
             finally:
                 conn.close()
 
-        data = await asyncio.to_thread(_download_sync)
-        if destination is None:
-            return data
-        dest = Path(destination)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        return dest
+        dest = Path(destination) if destination is not None else None
+        return await asyncio.to_thread(_download_sync, dest)
 
     async def send_reaction(
         self,

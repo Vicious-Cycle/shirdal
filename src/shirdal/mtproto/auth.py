@@ -49,6 +49,45 @@ def derive_tmp_aes_key_iv(new_nonce: bytes, server_nonce: bytes) -> tuple[bytes,
     return tmp_aes_key, tmp_aes_iv
 
 
+
+def _is_probable_prime(n: int, rounds: int = 24) -> bool:
+    """Miller-Rabin probabilistic primality test for 2048-bit DH primes."""
+    if n < 2:
+        return False
+    small_primes = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+    for sp in small_primes:
+        if n == sp:
+            return True
+        if n % sp == 0:
+            return False
+    d = n - 1
+    s = 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    for _ in range(rounds):
+        a = int.from_bytes(os.urandom(32), "big") % (n - 3) + 2
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _validate_dh_params(dh_prime: int, g: int) -> None:
+    if dh_prime.bit_length() != 2048:
+        raise MTProtoCryptoError(f"Invalid dh_prime bit length: {dh_prime.bit_length()} (expected 2048)")
+    if g not in (2, 3, 4, 5, 6, 7):
+        raise MTProtoCryptoError(f"Invalid DH generator g={g}")
+    if not _is_probable_prime(dh_prime) or not _is_probable_prime((dh_prime - 1) // 2):
+        raise MTProtoCryptoError("dh_prime is not a valid 2048-bit safe prime")
+
+
 class HandshakeSession:
     """Stateless-transport 3-step MTProto 2.0 Diffie-Hellman key exchange."""
 
@@ -161,6 +200,7 @@ class HandshakeSession:
             raise MTProtoCryptoError("server_DH_inner_data SHA-1 verification failed")
 
         dh_prime = int.from_bytes(dh_prime_bytes, "big")
+        _validate_dh_params(dh_prime, g)
         g_a = int.from_bytes(g_a_bytes, "big")
         if not (1 < g_a < dh_prime - 1):
             raise MTProtoCryptoError("Invalid g_a from server")

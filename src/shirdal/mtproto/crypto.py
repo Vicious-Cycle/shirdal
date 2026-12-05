@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
 import os
 import random
@@ -221,7 +222,7 @@ class AuthKey:
         aes_key, aes_iv = kdf_mtproto2(self.key, msg_key, from_client=from_client)
         padded = aes_ige_decrypt(ciphertext, aes_key, aes_iv)
         expected_msg_key = compute_msg_key(self.key, padded, from_client=from_client)
-        if msg_key != expected_msg_key:
+        if not hmac.compare_digest(msg_key, expected_msg_key):
             raise MTProtoCryptoError("msg_key verification failed (tampered or wrong key)")
         return padded
 

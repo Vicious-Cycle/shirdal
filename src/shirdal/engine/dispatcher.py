@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import logging
-from collections.abc import Awaitable, Callable
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from shirdal.core.adapter import TransportAdapter
-from shirdal.core.runtime import RuntimeProfile
 from shirdal.core.events import ChatRef, EventType, MessageEvent, UpdateEvent
+from shirdal.core.runtime import RuntimeProfile
 from shirdal.engine.context import Context
 from shirdal.engine.di import wrap_di_handler
 from shirdal.engine.filters import Filter
@@ -20,6 +23,13 @@ logger = logging.getLogger("shirdal.dispatcher")
 ContextHandler = Callable[[Context], Awaitable[Any]]
 ErrorHandler = Callable[[Context, Exception], Awaitable[Any]]
 WaiterKey = tuple[int, int]  # (chat_id, user_id)
+
+_active_semaphore: contextvars.ContextVar[asyncio.Semaphore | None] = contextvars.ContextVar(
+    "shirdal_active_semaphore", default=None
+)
+_active_chat_lock: contextvars.ContextVar[asyncio.Lock | None] = contextvars.ContextVar(
+    "shirdal_active_chat_lock", default=None
+)
 
 
 @dataclass(slots=True)
@@ -40,6 +50,9 @@ class Dispatcher:
         storage: FSMStorage | None = None,
         fsm_strategy: FSMStrategy = FSMStrategy.USER_IN_CHAT,
         max_concurrency: int | None = None,
+        *,
+        per_chat_lock: bool = False,
+        stop_on_match: bool = False,
     ) -> None:
         self._routes: list[_Route] = []
         self._routes_by_type: dict[EventType, list[_Route]] = {}
@@ -50,7 +63,38 @@ class Dispatcher:
         self.fsm_strategy = fsm_strategy
         limit = RuntimeProfile.auto().max_concurrency if max_concurrency is None else int(max_concurrency)
         self._semaphore: asyncio.Semaphore | None = asyncio.Semaphore(limit) if limit > 0 else None
+        self._per_chat_lock = per_chat_lock
+        self._chat_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+        self.stop_on_match = stop_on_match
         self._waiters: dict[WaiterKey, list[tuple[Filter | None, asyncio.Future[Context]]]] = {}
+
+    def _get_chat_lock(self, chat_id: int) -> asyncio.Lock | None:
+        if not self._per_chat_lock or chat_id == 0:
+            return None
+        lock = self._chat_locks.get(chat_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._chat_locks[chat_id] = lock
+        return lock
+
+    @contextlib.asynccontextmanager
+    async def suspend_execution_locks(self) -> AsyncIterator[None]:
+        """Temporarily release semaphore and per-chat lock while awaiting user input in ctx.ask()."""
+        chat_lock = _active_chat_lock.get()
+        sem = _active_semaphore.get()
+        if chat_lock is not None and chat_lock.locked():
+            chat_lock.release()
+        else:
+            chat_lock = None
+        if sem is not None:
+            sem.release()
+        try:
+            yield
+        finally:
+            if sem is not None:
+                await sem.acquire()
+            if chat_lock is not None:
+                await chat_lock.acquire()
 
     def register_waiter(
         self,
@@ -117,8 +161,8 @@ class Dispatcher:
                 self._routes_by_type.pop(ev_type, None)
         return before - len(self._routes)
 
-    def _build_chain(self, handler: ContextHandler) -> NextHandler:
-        call_next: NextHandler = wrap_di_handler(handler)
+    def _wrap_middlewares(self, leaf: NextHandler) -> NextHandler:
+        call_next: NextHandler = leaf
         for mw in reversed(self._middlewares):
             prev = call_next
 
@@ -128,11 +172,34 @@ class Dispatcher:
             call_next = _wrapped
         return call_next
 
+    def _build_chain(self, handler: ContextHandler) -> NextHandler:
+        return self._wrap_middlewares(wrap_di_handler(handler))
+
     async def _run_safe(self, chain: NextHandler, ctx: Context) -> None:
+        chat_lock = self._get_chat_lock(ctx.chat_id)
         try:
             if self._semaphore is not None:
                 async with self._semaphore:
-                    await chain(ctx)
+                    sem_tok = _active_semaphore.set(self._semaphore)
+                    try:
+                        if chat_lock is not None:
+                            async with chat_lock:
+                                lock_tok = _active_chat_lock.set(chat_lock)
+                                try:
+                                    await chain(ctx)
+                                finally:
+                                    _active_chat_lock.reset(lock_tok)
+                        else:
+                            await chain(ctx)
+                    finally:
+                        _active_semaphore.reset(sem_tok)
+            elif chat_lock is not None:
+                async with chat_lock:
+                    lock_tok = _active_chat_lock.set(chat_lock)
+                    try:
+                        await chain(ctx)
+                    finally:
+                        _active_chat_lock.reset(lock_tok)
             else:
                 await chain(ctx)
         except asyncio.CancelledError:
@@ -165,21 +232,34 @@ class Dispatcher:
             fsm_strategy=self.fsm_strategy,
             dispatcher=self,
         )
-        for idx, (flt, fut) in enumerate(list(entries)):
-            if fut.done():
-                continue
-            if flt is not None and not await flt.check(ctx):
-                ctx.command = None
-                ctx.args = []
-                ctx.arg_str = ""
-                ctx.match = None
-                continue
-            entries.pop(idx)
-            if not entries:
-                self._waiters.pop(key, None)
-            fut.set_result(ctx)
+        middleware_passed = False
+        resolved = False
+
+        async def _resolve_leaf(c: Context) -> None:
+            nonlocal middleware_passed, resolved
+            middleware_passed = True
+            for idx, (flt, fut) in enumerate(list(entries)):
+                if fut.done():
+                    continue
+                if flt is not None and not await flt.check(c):
+                    c.command = None
+                    c.args = []
+                    c.arg_str = ""
+                    c.match = None
+                    continue
+                entries.pop(idx)
+                if not entries:
+                    self._waiters.pop(key, None)
+                fut.set_result(c)
+                resolved = True
+                return
+
+        chain = self._wrap_middlewares(_resolve_leaf)
+        await chain(ctx)
+        if not middleware_passed:
+            # Blocked by middleware (e.g., antiflood or blacklist): consume update so it doesn't hit routes.
             return True
-        return False
+        return resolved
 
     async def dispatch(self, update: UpdateEvent, adapter: TransportAdapter) -> None:
         routes = list(self._routes_by_type.get(update.type, ()))
@@ -220,3 +300,5 @@ class Dispatcher:
             task = asyncio.create_task(self._run_safe(chain, dispatched_ctx))
             self._task_pool.add(task)
             task.add_done_callback(self._task_pool.discard)
+            if self.stop_on_match:
+                break

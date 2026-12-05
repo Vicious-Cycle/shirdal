@@ -12,6 +12,11 @@ class EventType(StrEnum):
     DELETE_MESSAGE = "delete_message"
     CALLBACK_QUERY = "callback_query"
     INLINE_QUERY = "inline_query"
+    PRE_CHECKOUT_QUERY = "pre_checkout_query"
+    SHIPPING_QUERY = "shipping_query"
+    CHAT_JOIN_REQUEST = "chat_join_request"
+    MESSAGE_REACTION = "message_reaction"
+    CHAT_MEMBER = "chat_member"
     RAW = "raw"
 
 

@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+from shirdal.core.runtime import RuntimeProfile
 from shirdal.core.adapter import FloodWaitError
 from shirdal.core.events import (
     ChatAction,
@@ -22,7 +23,7 @@ class MockAdapter:
 
     def __init__(self) -> None:
         self._connected = False
-        self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue(maxsize=RuntimeProfile.auto().webhook_queue_size)
         self._next_msg_id = 100
         self._queued_flood_waits: list[float] = []
         self.sent_messages: list[MessageEvent] = []

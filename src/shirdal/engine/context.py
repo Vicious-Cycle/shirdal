@@ -251,7 +251,8 @@ class Context:
         user_id = self.sender_id or 0
         self._dispatcher.register_waiter(self.chat_id, user_id, fut, filters)
         try:
-            return await asyncio.wait_for(fut, timeout=timeout)
+            async with self._dispatcher.suspend_execution_locks():
+                return await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._dispatcher.cancel_waiter(self.chat_id, user_id, fut)
 

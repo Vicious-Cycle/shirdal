@@ -66,10 +66,11 @@ class MySQLStorage:
             CREATE TABLE IF NOT EXISTS shirdal_fsm (
                 chat_id BIGINT NOT NULL,
                 user_id BIGINT NOT NULL,
+                topic_id BIGINT NOT NULL DEFAULT 0,
                 state VARCHAR(255),
                 data TEXT NOT NULL,
                 updated_at DOUBLE NOT NULL,
-                PRIMARY KEY (chat_id, user_id)
+                PRIMARY KEY (chat_id, user_id, topic_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """
         )
@@ -91,8 +92,8 @@ class MySQLStorage:
         if cached is not None:
             return cached[0], dict(cached[1])
         row = await self._execute(
-            "SELECT state, data FROM shirdal_fsm WHERE chat_id = %s AND user_id = %s",
-            (key[0], key[1]),
+            "SELECT state, data FROM shirdal_fsm WHERE chat_id = %s AND user_id = %s AND topic_id = %s",
+            (key[0], key[1], key[2] if len(key) > 2 else 0),
             fetchone=True,
         )
         if row is None:
@@ -108,14 +109,14 @@ class MySQLStorage:
         payload = json.dumps(data_val, ensure_ascii=False)
         await self._execute(
             """
-            INSERT INTO shirdal_fsm (chat_id, user_id, state, data, updated_at)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO shirdal_fsm (chat_id, user_id, topic_id, state, data, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 state = VALUES(state),
                 data = VALUES(data),
                 updated_at = VALUES(updated_at)
             """,
-            (key[0], key[1], state_val, payload, time.time()),
+            (key[0], key[1], key[2] if len(key) > 2 else 0, state_val, payload, time.time()),
         )
         self._fsm_cache[key] = (state_val, dict(data_val))
 
@@ -139,8 +140,8 @@ class MySQLStorage:
 
     async def clear(self, key: FSMKey) -> None:
         await self._execute(
-            "DELETE FROM shirdal_fsm WHERE chat_id = %s AND user_id = %s",
-            (key[0], key[1]),
+            "DELETE FROM shirdal_fsm WHERE chat_id = %s AND user_id = %s AND topic_id = %s",
+            (key[0], key[1], key[2] if len(key) > 2 else 0),
         )
         self._fsm_cache.pop(key, None)
 

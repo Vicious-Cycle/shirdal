@@ -1,0 +1,12 @@
+# shirdal v1.1.6
+
+> Fast, transport-agnostic, context-first Python framework for Telegram Bot API 10.5 and native MTProto 2.0.
+
+## AI Context Files
+- [Full AI Context & API Stubs](llms-full.txt): Single-file complete reference with verified runnable recipes and all 113 public exports.
+
+## Key Facts
+- Single top-level import: `from shirdal import ...`
+- Handler signature: `async def handler(ctx: Context) -> None`
+- Reply helper: `await ctx.reply(...)`
+- Testing: `MockAdapter` + `await bot.process_pending()`

@@ -52,10 +52,11 @@ class SQLiteStorage:
                 CREATE TABLE IF NOT EXISTS fsm_states (
                     chat_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
+                    topic_id INTEGER NOT NULL DEFAULT 0,
                     state TEXT,
                     data TEXT NOT NULL DEFAULT '{}',
                     updated_at REAL NOT NULL,
-                    PRIMARY KEY (chat_id, user_id)
+                    PRIMARY KEY (chat_id, user_id, topic_id)
                 )
                 """
             )
@@ -77,9 +78,10 @@ class SQLiteStorage:
         if cached is not None:
             return cached[0], dict(cached[1])
 
+        topic_id = key[2] if len(key) > 2 else 0
         cur = self._conn.execute(
-            "SELECT state, data FROM fsm_states WHERE chat_id = ? AND user_id = ?",
-            (key[0], key[1]),
+            "SELECT state, data FROM fsm_states WHERE chat_id = ? AND user_id = ? AND topic_id = ?",
+            (key[0], key[1], topic_id),
         )
         row = cur.fetchone()
         if row is None:
@@ -96,14 +98,14 @@ class SQLiteStorage:
         with self._conn:
             self._conn.execute(
                 """
-                INSERT INTO fsm_states (chat_id, user_id, state, data, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                INSERT INTO fsm_states (chat_id, user_id, topic_id, state, data, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, user_id, topic_id) DO UPDATE SET
                     state = excluded.state,
                     data = excluded.data,
                     updated_at = excluded.updated_at
                 """,
-                (key[0], key[1], state_val, payload, time.time()),
+                (key[0], key[1], key[2] if len(key) > 2 else 0, state_val, payload, time.time()),
             )
         self._fsm_cache[key] = (state_val, dict(data_val))
 
@@ -138,8 +140,8 @@ class SQLiteStorage:
     def _delete_fsm_row(self, key: FSMKey) -> None:
         with self._conn:
             self._conn.execute(
-                "DELETE FROM fsm_states WHERE chat_id = ? AND user_id = ?",
-                (key[0], key[1]),
+                "DELETE FROM fsm_states WHERE chat_id = ? AND user_id = ? AND topic_id = ?",
+                (key[0], key[1], key[2] if len(key) > 2 else 0),
             )
 
     async def clear(self, key: FSMKey) -> None:

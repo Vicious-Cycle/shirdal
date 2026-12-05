@@ -24,6 +24,8 @@ jobs:
           python-version: "3.11"
       - run: pip install mkdocs-material "mkdocstrings[python]"
       - run: pip install --no-deps -e .
+      - name: Auto-generate AI docs
+        run: PYTHONPATH=src python3 scripts/gen_ai_docs.py
       - run: mkdocs build
       - uses: actions/upload-pages-artifact@v3
         with:
