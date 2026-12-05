@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Auto-generate AI-native documentation (docs/llms-full.txt, docs/llms.txt, docs/index.md)
+directly from live shirdal source exports, signatures, dataclasses, enums, and filters.
+
+Usage:
+    PYTHONPATH=src python3 scripts/gen_ai_docs.py
+    PYTHONPATH=src python3 scripts/gen_ai_docs.py --check
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import enum
+import inspect
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+import shirdal  # noqa: E402
+from shirdal.engine.filters import Filter  # noqa: E402
+
+DOCS_DIR = REPO_ROOT / "docs"
+
+# Core classes whose public methods are expanded in full stub form
+EXPANDED_CLASSES = {
+    "Shirdal",
+    "SelfBot",
+    "MultiBot",
+    "Router",
+    "Dispatcher",
+    "Context",
+    "FSMContext",
+    "MemoryStorage",
+    "SQLiteStorage",
+    "RedisStorage",
+    "MySQLStorage",
+    "BotAPIAdapter",
+    "MockAdapter",
+    "NativeMTProtoAdapter",
+    "WebhookServer",
+    "Scheduler",
+    "AntiFloodAdapter",
+    "AntiFloodConfig",
+}
+
+
+def _clean_doc(obj: Any) -> str:
+    doc = inspect.getdoc(obj) or ""
+    first_line = doc.splitlines()[0].strip() if doc else ""
+    return first_line
+
+
+def _format_sig(obj: Any) -> str:
+    try:
+        sig = inspect.signature(obj)
+        text = str(sig)
+    except (ValueError, TypeError):
+        return "(...)"
+    # Normalize forward-ref quotes and ugly object reprs for determinism
+    text = text.replace("'", "")
+    return text
+
+
+def _render_enum(name: str, cls: type[enum.Enum]) -> list[str]:
+    lines = [f"class {name}(Enum):"]
+    for member in cls:
+        lines.append(f"    {member.name} = {member.value!r}")
+    return lines
+
+
+def _render_dataclass(name: str, cls: type[Any]) -> list[str]:
+    lines = [f"@dataclass\nclass {name}:"]
+    for f in dataclasses.fields(cls):
+        type_str = str(f.type).replace("'", "")
+        if f.default is not dataclasses.MISSING:
+            lines.append(f"    {f.name}: {type_str} = {f.default!r}")
+        elif f.default_factory is not dataclasses.MISSING:
+            lines.append(f"    {f.name}: {type_str} = <factory>")
+        else:
+            lines.append(f"    {f.name}: {type_str}")
+    return lines
+
+
+def _render_class(name: str, cls: type[Any]) -> list[str]:
+    doc = _clean_doc(cls)
+    lines = [f"class {name}:"]
+    if doc:
+        lines.append(f'    """{doc}"""')
+    try:
+        init_sig = _format_sig(cls.__init__)
+        lines.append(f"    def __init__{init_sig}: ...")
+    except Exception:
+        pass
+
+    if name not in EXPANDED_CLASSES:
+        return lines
+
+    for attr_name, member in cls.__dict__.items():
+        if attr_name.startswith("_"):
+            continue
+        if isinstance(member, property):
+            lines.append(f"    @property\n    def {attr_name}(self) -> Any: ...")
+            continue
+        if isinstance(member, (staticmethod, classmethod)):
+            fn = member.__func__
+            prefix = "async def" if inspect.iscoroutinefunction(fn) else "def"
+            dec = "@staticmethod" if isinstance(member, staticmethod) else "@classmethod"
+            lines.append(f"    {dec}\n    {prefix} {attr_name}{_format_sig(fn)}: ...")
+            continue
+        if callable(member):
+            prefix = "async def" if inspect.iscoroutinefunction(member) else "def"
+            lines.append(f"    {prefix} {attr_name}{_format_sig(member)}: ...")
+    return lines
+
+
+def _render_api_stubs() -> str:
+    enums: list[str] = []
+    dclasses: list[str] = []
+    classes: list[str] = []
+    functions: list[str] = []
+    filters: list[str] = []
+    constants: list[str] = []
+
+    for name in shirdal.__all__:
+        obj = getattr(shirdal, name)
+        if isinstance(obj, type) and issubclass(obj, enum.Enum):
+            enums.extend(_render_enum(name, obj))
+            enums.append("")
+        elif isinstance(obj, type) and dataclasses.is_dataclass(obj):
+            dclasses.extend(_render_dataclass(name, obj))
+            dclasses.append("")
+        elif isinstance(obj, type):
+            classes.extend(_render_class(name, obj))
+            classes.append("")
+        elif isinstance(obj, Filter):
+            doc = _clean_doc(obj)
+            filters.append(f"{name}: Filter  # {doc}" if doc else f"{name}: Filter")
+        elif callable(obj):
+            prefix = "async def" if inspect.iscoroutinefunction(obj) else "def"
+            doc = _clean_doc(obj)
+            suffix = f"  # {doc}" if doc else ""
+            functions.append(f"{prefix} {name}{_format_sig(obj)}: ...{suffix}")
+        else:
+            constants.append(f"{name} = {obj!r}")
+
+    sections = [
+        "### Core Classes & Methods\n```python\n" + "\n".join(classes).strip() + "\n```",
+        "### Dataclasses & Events\n```python\n" + "\n".join(dclasses).strip() + "\n```",
+        "### Enums\n```python\n" + "\n".join(enums).strip() + "\n```",
+        "### Pre-built Filters (combine with `&`, `|`, `~`)\n```python\n" + "\n".join(filters).strip() + "\n```",
+        "### Public Functions & Helpers\n```python\n" + "\n".join(functions).strip() + "\n```",
+    ]
+    if constants:
+        sections.append("### Constants\n```python\n" + "\n".join(constants).strip() + "\n```")
+    return "\n\n".join(sections)
+
+
+ANTI_HALLUCINATION = """## Critical Rules (Read Before Writing Any Code)
+
+1. **Single Import:** Everything public is exported directly from `shirdal` (`from shirdal import Shirdal, Router, Context, command, regex, text, ...`).
+2. **Context-First API:** Handlers receive `(ctx: Context)` (plus optional DI args). Reply with `await ctx.reply("...")` — **never** `message.answer(...)` (that is aiogram).
+3. **Filter Syntax:**
+   - `text` is a **Filter instance** checking if a message has non-empty text, NOT a callable function and NOT `==`-comparable. For exact text matching use `F.text == "hello"` or `regex(r"^hello$")` — **never** `text("hello")` or `text == "hello"`.
+   - `command("start")` defaults to `prefix="."` (selfbot style); for Bot API `/` commands use `@bot.on_command("start")` or `command("start", prefix="/")`.
+   - Combine filters with `&`, `|`, `~`: e.g. `private & command("start")`.
+4. **Routing Semantics:** By default (`stop_on_match=False`), the `Dispatcher` evaluates **all** registered routers/handlers and runs every matching route. Pass `stop_on_match=True` to `Dispatcher` if you want first-match-only execution.
+5. **Interactive Conversations (`ctx.ask` & FSM):**
+   - `reply = await ctx.ask("Your name?", timeout=60.0)` waits for the user's next message in the same chat, passes it through middlewares (antiflood/blacklist), and temporarily releases concurrency/chat locks while waiting.
+   - `FSMStrategy.USER_IN_TOPIC` isolates state by `(chat_id, user_id, topic_id)`.
+6. **Testing Without a Token:** Use `MockAdapter`: push events with `ev = await adapter.push_incoming(text, chat_id=1, sender_id=10, is_outgoing=False)` (note `is_outgoing=False` for incoming messages!) and dispatch via `await bot.dispatcher.dispatch(ev, adapter)` + `await asyncio.sleep(0.05)`.
+"""
+
+RECIPES = """## Verified Runnable Recipes (Executed in CI with MockAdapter)
+
+### 1. Command & Regex Bot
+```python
+import asyncio
+from shirdal import Shirdal, MockAdapter, Context, F, command, regex
+
+async def main() -> None:
+    adapter = MockAdapter()
+    bot = Shirdal(adapter=adapter)
+
+    @bot.on_command("start")
+    async def on_start(ctx: Context) -> None:
+        await ctx.reply(f"Welcome! Args: {ctx.args}")
+
+    @bot.on(F.text == "ping")
+    async def on_ping(ctx: Context) -> None:
+        await ctx.reply("pong")
+
+    @bot.on(regex(r"^hi\s+(\w+)$"))
+    async def on_hi(ctx: Context) -> None:
+        assert ctx.match is not None
+        await ctx.reply(f"Hello {ctx.match.group(1)}")
+
+    for msg in ("/start alpha", "ping", "hi world"):
+        ev = await adapter.push_incoming(msg, chat_id=1, sender_id=10, is_outgoing=False)
+        await bot.dispatcher.dispatch(ev, adapter)
+    await asyncio.sleep(0.05)
+    assert [m.text for m in adapter.sent_messages] == ["Welcome! Args: ['alpha']", "pong", "Hello world"]
+
+asyncio.run(main())
+```
+
+### 2. Multi-Step FSM + `ctx.ask()` + Inline Keyboard
+```python
+import asyncio
+from shirdal import (
+    Shirdal, MockAdapter, Context, StatesGroup, State, EventType,
+    F, button, inline_keyboard,
+)
+
+class OrderForm(StatesGroup):
+    waiting_qty = State()
+
+async def main() -> None:
+    adapter = MockAdapter()
+    bot = Shirdal(adapter=adapter)
+
+    @bot.on_command("order")
+    async def start_order(ctx: Context) -> None:
+        await ctx.state.set(OrderForm.waiting_qty)
+        ans = await ctx.ask("How many?", timeout=5.0)
+        await ctx.state.update(qty=ans.text)
+        kb = inline_keyboard([[button("Confirm", callback_data="confirm")]])
+        await ctx.reply(f"Confirm qty={ans.text}?", reply_markup=kb)
+
+    @bot.on_callback(F.callback_data == "confirm")
+    async def confirm_order(ctx: Context) -> None:
+        data = await ctx.state.data()
+        await ctx.state.clear()
+        await ctx.reply(f"Ordered {data.get('qty')}!")
+
+    ev1 = await adapter.push_incoming("/order", chat_id=2, sender_id=20, is_outgoing=False)
+    await bot.dispatcher.dispatch(ev1, adapter)
+    await asyncio.sleep(0.02)
+
+    ev2 = await adapter.push_incoming("3", chat_id=2, sender_id=20, is_outgoing=False)
+    await bot.dispatcher.dispatch(ev2, adapter)
+    await asyncio.sleep(0.02)
+
+    ev3 = await adapter.push_incoming("confirm", chat_id=2, sender_id=20, is_outgoing=False, event_type=EventType.CALLBACK_QUERY)
+    assert ev3.message is not None
+    ev3.message.callback_data = "confirm"
+    await bot.dispatcher.dispatch(ev3, adapter)
+    await asyncio.sleep(0.05)
+    assert adapter.sent_messages[-1].text == "Ordered 3!"
+
+asyncio.run(main())
+```
+
+### 3. Router + Middleware + AntiFloodAdapter
+```python
+import asyncio
+from typing import Any
+from shirdal import Shirdal, Router, MockAdapter, Context, AntiFloodAdapter, AntiFloodConfig
+
+async def main() -> None:
+    raw_adapter = MockAdapter()
+    adapter = AntiFloodAdapter(raw_adapter, AntiFloodConfig(per_chat_interval=0.05))
+    bot = Shirdal(adapter=adapter)
+
+    async def guard_mw(ctx: Context, next_handler: Any) -> Any:
+        if ctx.sender_id == 999:
+            return None  # blocked user
+        return await next_handler(ctx)
+
+    bot.use(guard_mw)
+    admin = Router("admin")
+
+    @admin.on_command("ping")
+    async def ping_cmd(ctx: Context) -> None:
+        await ctx.reply("admin-pong")
+
+    bot.include_router(admin)
+    ev = await raw_adapter.push_incoming("/ping", chat_id=3, sender_id=30, is_outgoing=False)
+    await bot.dispatcher.dispatch(ev, adapter)
+    await asyncio.sleep(0.05)
+    assert raw_adapter.sent_messages[-1].text == "admin-pong"
+
+asyncio.run(main())
+```"""
+
+
+def build_llms_full() -> str:
+    return "\n".join([
+        f"# shirdal v{shirdal.__version__} — Auto-Generated AI Context",
+        "",
+        f"> Auto-generated from live source (`shirdal.__all__`, {len(shirdal.__all__)} exports). Do not edit manually.",
+        "",
+        ANTI_HALLUCINATION.strip(),
+        "",
+        RECIPES.strip(),
+        "",
+        "## Complete Auto-Generated API Reference",
+        "",
+        _render_api_stubs().strip(),
+        "",
+    ])
+
+
+def build_llms_txt() -> str:
+    return "\n".join([
+        f"# shirdal v{shirdal.__version__}",
+        "",
+        "> Fast, transport-agnostic, context-first Python framework for Telegram Bot API 10.5 and native MTProto 2.0.",
+        "",
+        "## AI Context Files",
+        "- [Full AI Context & API Stubs](llms-full.txt): Single-file complete reference with verified runnable recipes and all 113 public exports.",
+        "",
+        "## Key Facts",
+        "- Single top-level import: `from shirdal import ...`",
+        "- Handler signature: `async def handler(ctx: Context) -> None`",
+        "- Reply helper: `await ctx.reply(...)`",
+        "- Testing: `MockAdapter` + `await bot.process_pending()`",
+        "",
+    ])
+
+
+def build_index_md() -> str:
+    return "\n".join([
+        f"# shirdal v{shirdal.__version__}",
+        "",
+        "Documentation for **shirdal** is auto-generated directly from the live Python codebase and verified in CI.",
+        "",
+        "- **[llms-full.txt](llms-full.txt)** — Complete single-file AI reference (anti-hallucination rules, CI-verified runnable recipes, and full AST/signature stubs for all 113 exports).",
+        "- **[llms.txt](llms.txt)** — Compact index for LLM crawlers and tools.",
+        "",
+        "Regenerate locally:",
+        "",
+        "```bash",
+        "PYTHONPATH=src python3 scripts/gen_ai_docs.py",
+        "```",
+        "",
+    ])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true", help="Fail if generated docs are out of date.")
+    args = parser.parse_args()
+
+    DOCS_DIR.mkdir(parents=True, exist_ok=True)
+    targets = {
+        DOCS_DIR / "llms-full.txt": build_llms_full(),
+        DOCS_DIR / "llms.txt": build_llms_txt(),
+        DOCS_DIR / "index.md": build_index_md(),
+    }
+
+    if args.check:
+        stale = []
+        for path, expected in targets.items():
+            if not path.exists() or path.read_text(encoding="utf-8") != expected:
+                stale.append(str(path.relative_to(REPO_ROOT)))
+        if stale:
+            print("Out-of-date auto-generated docs:", ", ".join(stale), file=sys.stderr)
+            return 1
+        print("Auto-generated docs are up to date.")
+        return 0
+
+    for path, content in targets.items():
+        path.write_text(content, encoding="utf-8")
+        print(f"Generated {path.relative_to(REPO_ROOT)} ({len(content.encode('utf-8'))} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
