@@ -429,7 +429,7 @@ def build_index_md() -> str:
         "",
         "## AI-Ready Documentation (Auto-Generated)",
         "",
-        "- **<a href="llms-full.txt" download="shirdal-llms-full.txt">Download llms-full.txt</a>** ([view](llms-full.txt)) — Single-file complete AI context (rules, CI-verified recipes, and all 113 public exports).",
+        "- **<a href="llms-full.txt" download="shirdal-llms-full.txt">Download llms-full.txt</a>** ([view](llms-full.txt)) — Single-file complete AI context (rules, CI-verified recipes, and all 113 public exports).',
         "- **[llms.txt](llms.txt)** — Compact LLM index.",
         "",
         "## Sections",
@@ -467,7 +467,7 @@ def build_api_reference_md() -> str:
     return "\n".join([
         "# API Reference",
         "",
-        f"> Auto-generated from `shirdal.__all__` ({len(shirdal.__all__)} public exports).",
+        f"> Auto-generated from `shirdal.__all__` ({len(shirdal.__all__)} public exports).',
         "",
         _render_api_stubs().strip(),
         "",
