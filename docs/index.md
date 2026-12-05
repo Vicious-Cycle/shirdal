@@ -10,7 +10,7 @@ pip install shirdal
 
 ## AI-Ready Documentation (Auto-Generated)
 
-- **[llms-full.txt](llms-full.txt)** — Single-file complete AI context (rules, CI-verified recipes, and all 113 public exports).
+- **<a href="llms-full.txt" download="shirdal-llms-full.txt">Download llms-full.txt</a>** ([view](llms-full.txt)) — Single-file complete AI context (rules, CI-verified recipes, and all 113 public exports).
 - **[llms.txt](llms.txt)** — Compact LLM index.
 
 ## Sections
