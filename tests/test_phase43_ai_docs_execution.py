@@ -30,7 +30,7 @@ class TestPhase43AIDocsExecution(unittest.TestCase):
             "## Complete Auto-Generated API Reference", 1
         )[0]
         blocks = re.findall(r"```python\n(.*?)```", recipes_section, flags=re.DOTALL)
-        self.assertGreaterEqual(len(blocks), 3)
+        self.assertGreaterEqual(len(blocks), 6)
 
         env = dict(os.environ)
         env["PYTHONPATH"] = str(REPO_ROOT / "src")

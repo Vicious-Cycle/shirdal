@@ -47,6 +47,9 @@ EXPANDED_CLASSES = {
     "Scheduler",
     "AntiFloodAdapter",
     "AntiFloodConfig",
+    "DraftStream",
+    "RichDraftStream",
+    "HybridAdapter",
 }
 
 
@@ -286,7 +289,94 @@ async def main() -> None:
     assert raw_adapter.sent_messages[-1].text == "admin-pong"
 
 asyncio.run(main())
-```"""
+```
+
+### 4. Scheduler (`bot.every`) & Media Sending (`ctx.reply_media`)
+```python
+import asyncio
+from shirdal import Shirdal, MockAdapter, Context
+
+async def main() -> None:
+    adapter = MockAdapter()
+    bot = Shirdal(adapter=adapter)
+    ticks = 0
+
+    @bot.every(seconds=0.02, run_immediately=True)
+    async def heartbeat(b: Shirdal) -> None:
+        nonlocal ticks
+        ticks += 1
+
+    @bot.on_command("doc")
+    async def send_doc(ctx: Context) -> None:
+        await ctx.reply_media(b"PDF_BYTES", caption="report.pdf")
+
+    bot.scheduler.start()
+    ev = await adapter.push_incoming("/doc", chat_id=4, sender_id=40, is_outgoing=False)
+    await bot.dispatcher.dispatch(ev, adapter)
+    await asyncio.sleep(0.05)
+    await bot.scheduler.stop()
+    assert ticks >= 1
+    assert adapter.sent_media[-1][2] == "report.pdf"
+
+asyncio.run(main())
+```
+
+### 5. Typed Events (`PRE_CHECKOUT_QUERY`, `MESSAGE_REACTION`, `CHAT_JOIN_REQUEST`)
+```python
+import asyncio
+from shirdal import Shirdal, MockAdapter, Context, EventType
+
+async def main() -> None:
+    adapter = MockAdapter()
+    bot = Shirdal(adapter=adapter)
+    seen: list[str] = []
+
+    @bot.on(event_type=EventType.PRE_CHECKOUT_QUERY)
+    async def on_checkout(ctx: Context) -> None:
+        seen.append(f"checkout:{ctx.text}")
+
+    @bot.on(event_type=EventType.MESSAGE_REACTION)
+    async def on_react(ctx: Context) -> None:
+        seen.append("reaction")
+
+    @bot.on(event_type=EventType.CHAT_JOIN_REQUEST)
+    async def on_join(ctx: Context) -> None:
+        seen.append("join")
+
+    for ev_type, txt in (
+        (EventType.PRE_CHECKOUT_QUERY, "sku_99"),
+        (EventType.MESSAGE_REACTION, ""),
+        (EventType.CHAT_JOIN_REQUEST, ""),
+    ):
+        ev = await adapter.push_incoming(txt, chat_id=5, sender_id=50, is_outgoing=False, event_type=ev_type)
+        await bot.dispatcher.dispatch(ev, adapter)
+    await asyncio.sleep(0.05)
+    assert seen == ["checkout:sku_99", "reaction", "join"]
+
+asyncio.run(main())
+```
+
+### 6. `SelfBot` (MTProto Userbot Style with `.` Prefix)
+```python
+import asyncio
+from shirdal import SelfBot, MockAdapter, Context
+
+async def main() -> None:
+    adapter = MockAdapter()
+    sb = SelfBot(adapter=adapter)
+
+    @sb.on_command("alive", prefix=".")
+    async def alive(ctx: Context) -> None:
+        await ctx.reply("selfbot-ok")
+
+    ev = await adapter.push_incoming(".alive", chat_id=6, sender_id=60, is_outgoing=False)
+    await sb.dispatcher.dispatch(ev, adapter)
+    await asyncio.sleep(0.05)
+    assert adapter.sent_messages[-1].text == "selfbot-ok"
+
+asyncio.run(main())
+```
+"""
 
 
 def build_llms_full() -> str:
@@ -344,7 +434,8 @@ def build_index_md() -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true", help="Fail if generated docs are out of date.")
+    parser.add_argument("--check", action="store_true", help="Verify all exports and version are present.")
+    parser.add_argument("--strict", action="store_true", help="Require byte-for-byte match (Python 3.11).")
     args = parser.parse_args()
 
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
@@ -353,6 +444,18 @@ def main() -> int:
         DOCS_DIR / "llms.txt": build_llms_txt(),
         DOCS_DIR / "index.md": build_index_md(),
     }
+
+    if args.strict:
+        stale = [
+            str(p.relative_to(REPO_ROOT))
+            for p, expected in targets.items()
+            if not p.exists() or p.read_text(encoding="utf-8") != expected
+        ]
+        if stale:
+            print("Strict doc check failed (out of date):", ", ".join(stale), file=sys.stderr)
+            return 1
+        print("Strict doc check passed.")
+        return 0
 
     if args.check:
         missing_files = [
