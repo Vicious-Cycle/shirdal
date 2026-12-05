@@ -4,7 +4,7 @@
 
 **One Python Framework for Telegram Bots and Userbots**
 
-[Documentation](https://vicious-cycle.github.io/shirdal/) • [Benchmarks](https://github.com/Vicious-Cycle/shircrypt#benchmarks) • [Download Docs (.md)](https://vicious-cycle.github.io/shirdal/shirdal-docs.md) • [فارسی](README.fa.md)
+[Documentation](https://vicious-cycle.github.io/shirdal/) • [Benchmarks](https://github.com/Vicious-Cycle/shircrypt#benchmarks) • [Download AI Docs (llms-full.txt)](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/llms-full.txt) • [فارسی](README.fa.md)
 
 [![CI](https://github.com/Vicious-Cycle/shirdal/actions/workflows/ci.yml/badge.svg)](https://github.com/Vicious-Cycle/shirdal/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/shirdal.svg?color=d4a843)](https://pypi.org/project/shirdal/)
@@ -74,7 +74,7 @@ pip install "shirdal[telethon]"   # Telethon adapter
 ## Resources
 
 - Check out the [**Documentation**](https://vicious-cycle.github.io/shirdal/) for full guides, `HybridAdapter`, `FSM`, and auto-generated API Reference.
-- Download the [**Full Docs (.md)**](https://vicious-cycle.github.io/shirdal/shirdal-docs.md) for offline reading or AI assistants.
+- Download the [**AI Docs (llms-full.txt)**](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/llms-full.txt) for offline reading or AI assistants.
 - Explore [**shircrypt**](https://github.com/Vicious-Cycle/shircrypt) for Rust MTProto 2.0 cryptography benchmarks.
 - Contributions and security reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
