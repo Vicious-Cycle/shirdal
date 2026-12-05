@@ -41,6 +41,11 @@ class MockAdapter:
         self.get_chat_calls: int = 0
         self.chats: dict[int | str, ChatRef] = {}
         self.invoked_methods: list[tuple[str, dict[str, Any]]] = []
+        self.sent_polls: list[dict[str, Any]] = []
+        self.sent_ephemeral: list[dict[str, Any]] = []
+        self.sent_rich: list[dict[str, Any]] = []
+        self.answered_callbacks: list[dict[str, Any]] = []
+        self.answered_inline: list[dict[str, Any]] = []
         self._mock_media_bytes: bytes = b"SHIRDAL_MOCK_MEDIA"
 
     def queue_flood_wait(self, seconds: float) -> None:
@@ -103,6 +108,8 @@ class MockAdapter:
         *,
         reply_to: int | None = None,
         parse_mode: str | None = "html",
+        reply_markup: Any = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         self._maybe_raise_flood()
         self._next_msg_id += 1
@@ -124,6 +131,8 @@ class MockAdapter:
         text: str,
         *,
         parse_mode: str | None = "html",
+        reply_markup: Any = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         self._maybe_raise_flood()
         msg = MessageEvent(
@@ -293,3 +302,111 @@ class MockAdapter:
             return self.chats[chat_id]
         cid = int(chat_id) if isinstance(chat_id, int) else 0
         return ChatRef(id=cid, type="supergroup", title=f"Chat {chat_id}")
+
+    async def send_poll(
+        self,
+        chat_id: int | str,
+        question: str,
+        options: Sequence[str],
+        **kwargs: Any,
+    ) -> MessageEvent:
+        self._maybe_raise_flood()
+        self._next_msg_id += 1
+        self.sent_polls.append({"chat_id": chat_id, "question": question, "options": list(options), **kwargs})
+        msg = MessageEvent(
+            id=self._next_msg_id,
+            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            sender=UserRef(id=0, is_self=True),
+            text=question,
+            is_outgoing=True,
+        )
+        self.sent_messages.append(msg)
+        return msg
+
+    async def send_ephemeral_message(
+        self,
+        chat_id: int | str,
+        text: str,
+        *,
+        ttl: float | None = None,
+        **kwargs: Any,
+    ) -> MessageEvent:
+        self._maybe_raise_flood()
+        self._next_msg_id += 1
+        self.sent_ephemeral.append({"chat_id": chat_id, "text": text, "ttl": ttl, **kwargs})
+        msg = MessageEvent(
+            id=self._next_msg_id,
+            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            sender=UserRef(id=0, is_self=True),
+            text=text,
+            is_outgoing=True,
+        )
+        self.sent_messages.append(msg)
+        return msg
+
+    async def edit_ephemeral_message(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        text: str,
+        **kwargs: Any,
+    ) -> MessageEvent:
+        return await self.edit_message(chat_id, message_id, text, **kwargs)
+
+    async def delete_ephemeral_message(self, chat_id: int | str, message_id: int) -> bool:
+        self._maybe_raise_flood()
+        self.deleted_ids.append((chat_id, [message_id]))
+        return True
+
+    async def send_rich_message(
+        self,
+        chat_id: int | str,
+        rich_msg: Any,
+        **kwargs: Any,
+    ) -> MessageEvent:
+        self._maybe_raise_flood()
+        self._next_msg_id += 1
+        text_val = getattr(rich_msg, "text", None) or str(rich_msg)
+        self.sent_rich.append({"chat_id": chat_id, "rich": rich_msg, **kwargs})
+        msg = MessageEvent(
+            id=self._next_msg_id,
+            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            sender=UserRef(id=0, is_self=True),
+            text=text_val,
+            is_outgoing=True,
+        )
+        self.sent_messages.append(msg)
+        return msg
+
+    async def send_rich_message_draft(
+        self,
+        chat_id: int | str,
+        draft_id: int,
+        rich_msg: Any,
+        **kwargs: Any,
+    ) -> bool:
+        self._maybe_raise_flood()
+        self.sent_rich.append({"chat_id": chat_id, "draft_id": draft_id, "rich": rich_msg, **kwargs})
+        return True
+
+    async def answer_callback(
+        self,
+        callback_id: str,
+        text: str | None = None,
+        *,
+        show_alert: bool = False,
+        **kwargs: Any,
+    ) -> bool:
+        self._maybe_raise_flood()
+        self.answered_callbacks.append({"callback_id": callback_id, "text": text, "show_alert": show_alert, **kwargs})
+        return True
+
+    async def answer_inline_query(
+        self,
+        inline_query_id: str,
+        results: Sequence[Any],
+        **kwargs: Any,
+    ) -> bool:
+        self._maybe_raise_flood()
+        self.answered_inline.append({"inline_query_id": inline_query_id, "results": list(results), **kwargs})
+        return True

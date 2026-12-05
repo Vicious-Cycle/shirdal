@@ -42,7 +42,8 @@ class MultiBot:
     def add_adapter(
         self, name: str, adapter: TransportAdapter, **bot_kwargs: Any
     ) -> SelfBot:
-        bot = SelfBot(adapter, use_uvloop=self._use_uvloop, **bot_kwargs)
+        use_uvloop = bot_kwargs.pop("use_uvloop", self._use_uvloop)
+        bot = SelfBot(adapter, use_uvloop=use_uvloop, **bot_kwargs)
         return self.add(name, bot)
 
     def use(self, middleware: Middleware) -> Middleware:
