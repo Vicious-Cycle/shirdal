@@ -63,5 +63,6 @@ markdown_extensions:
 
 nav:
   - Home: index.md
-  - AI Context (llms-full.txt): llms-full.txt
-  - LLMs Index (llms.txt): llms.txt
+  - Core Rules & Differences: rules.md
+  - Verified Recipes: recipes.md
+  - API Reference: api-reference.md
