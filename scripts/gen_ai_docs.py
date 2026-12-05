@@ -14,6 +14,7 @@ import dataclasses
 import enum
 import inspect
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -428,7 +429,7 @@ def build_index_md() -> str:
         "",
         "## AI-Ready Documentation (Auto-Generated)",
         "",
-        "- **[llms-full.txt](llms-full.txt)** — Single-file complete AI context (rules, CI-verified recipes, and all 113 public exports).",
+        "- **<a href="llms-full.txt" download="shirdal-llms-full.txt">Download llms-full.txt</a>** ([view](llms-full.txt)) — Single-file complete AI context (rules, CI-verified recipes, and all 113 public exports).",
         "- **[llms.txt](llms.txt)** — Compact LLM index.",
         "",
         "## Sections",
@@ -472,6 +473,17 @@ def build_api_reference_md() -> str:
         "",
     ])
 
+
+def build_llms_zip_bytes(llms_full_text: str) -> bytes:
+    import io
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        info = zipfile.ZipInfo("llms-full.txt", date_time=(2026, 1, 1, 0, 0, 0))
+        zf.writestr(info, llms_full_text.encode("utf-8"))
+    return buf.getvalue()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="Verify all exports and version are present.")
@@ -479,21 +491,27 @@ def main() -> int:
     args = parser.parse_args()
 
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
-    targets = {
-        DOCS_DIR / "llms-full.txt": build_llms_full(),
+    llms_full_text = build_llms_full()
+    targets: dict[Path, str | bytes] = {
+        DOCS_DIR / "llms-full.txt": llms_full_text,
         DOCS_DIR / "llms.txt": build_llms_txt(),
         DOCS_DIR / "index.md": build_index_md(),
         DOCS_DIR / "rules.md": build_rules_md(),
         DOCS_DIR / "recipes.md": build_recipes_md(),
         DOCS_DIR / "api-reference.md": build_api_reference_md(),
+        DOCS_DIR / "shirdal-llms.zip": build_llms_zip_bytes(llms_full_text),
     }
 
     if args.strict:
-        stale = [
-            str(p.relative_to(REPO_ROOT))
-            for p, expected in targets.items()
-            if not p.exists() or p.read_text(encoding="utf-8") != expected
-        ]
+        stale = []
+        for p, expected in targets.items():
+            if not p.exists():
+                stale.append(str(p.relative_to(REPO_ROOT)))
+            elif isinstance(expected, bytes):
+                if p.read_bytes() != expected:
+                    stale.append(str(p.relative_to(REPO_ROOT)))
+            elif p.read_text(encoding="utf-8") != expected:
+                stale.append(str(p.relative_to(REPO_ROOT)))
         if stale:
             print("Strict doc check failed (out of date):", ", ".join(stale), file=sys.stderr)
             return 1
@@ -504,7 +522,7 @@ def main() -> int:
         missing_files = [
             str(p.relative_to(REPO_ROOT))
             for p in targets
-            if not p.exists() or not p.read_text(encoding="utf-8").strip()
+            if not p.exists() or p.stat().st_size == 0
         ]
         if missing_files:
             print("Missing auto-generated docs:", ", ".join(missing_files), file=sys.stderr)
@@ -521,8 +539,12 @@ def main() -> int:
         return 0
 
     for path, content in targets.items():
-        path.write_text(content, encoding="utf-8")
-        print(f"Generated {path.relative_to(REPO_ROOT)} ({len(content.encode('utf-8'))} bytes)")
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+            print(f"Generated {path.relative_to(REPO_ROOT)} ({len(content)} bytes)")
+        else:
+            path.write_text(content, encoding="utf-8")
+            print(f"Generated {path.relative_to(REPO_ROOT)} ({len(content.encode('utf-8'))} bytes)")
     return 0
 
 

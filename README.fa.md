@@ -4,7 +4,7 @@
 
 **یک فریم‌ورک مدرن پایتون برای ربات‌ها و یوزربات‌های تلگرام**
 
-[مستندات آنلاین](https://vicious-cycle.github.io/shirdal/) • [بنچمارک‌ها](https://github.com/Vicious-Cycle/shircrypt#benchmarks) • [دانلود مستندات هوش مصنوعی (llms-full.txt)](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/llms-full.txt) • [English](README.md)
+[مستندات آنلاین](https://vicious-cycle.github.io/shirdal/) • [بنچمارک‌ها](https://github.com/Vicious-Cycle/shircrypt#benchmarks) • [دانلود مستندات هوش مصنوعی (.zip)](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/shirdal-llms.zip) • [English](README.md)
 
 [![CI](https://github.com/Vicious-Cycle/shirdal/actions/workflows/ci.yml/badge.svg)](https://github.com/Vicious-Cycle/shirdal/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/shirdal.svg?color=d4a843)](https://pypi.org/project/shirdal/)
@@ -91,7 +91,7 @@ pip install "shirdal[telethon]"   # آداپتر Telethon
 ## منابع
 
 - [**مستندات کامل آنلاین**](https://vicious-cycle.github.io/shirdal/)
-- [**دانلود یک‌جای مستندات هوش مصنوعی (llms-full.txt)**](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/llms-full.txt)
+- [**دانلود یک‌جای مستندات هوش مصنوعی (.zip)**](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/shirdal-llms.zip)
 - [**گزارش بنچمارک‌های shircrypt**](https://github.com/Vicious-Cycle/shircrypt)
 
 </div>
