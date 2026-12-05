@@ -709,6 +709,17 @@ class Context:
             )
         )
 
+    async def answer_callback(
+        self,
+        text: str | None = None,
+        *,
+        show_alert: bool = False,
+        url: str | None = None,
+        cache_time: int = 0,
+    ) -> bool:
+        """Alias for :meth:`answer`."""
+        return await self.answer(text, show_alert=show_alert, url=url, cache_time=cache_time)
+
     async def answer(
         self,
         text: str | None = None,
@@ -869,7 +880,7 @@ class Context:
         **kwargs: Any,
     ) -> Context:
         """Reply with an interactive HTML Widget (Bot API 10.4+)."""
-        fn = getattr(self.adapter, "send_widget", None)
+        fn = self._resolve_adapter_method("send_widget")
         if fn is None:
             raise AttributeError("Current adapter does not support send_widget.")
         sent = await fn(
@@ -895,7 +906,7 @@ class Context:
         **kwargs: Any,
     ) -> Context:
         """Reply with a standard or Mighty Poll (Bot API 9.6+)."""
-        fn = getattr(self.adapter, "send_poll", None)
+        fn = self._resolve_adapter_method("send_poll")
         if fn is None:
             raise AttributeError("Current adapter does not support send_poll.")
         sent = await fn(
@@ -921,7 +932,7 @@ class Context:
         **kwargs: Any,
     ) -> Context:
         """Reply with a Live Photo (Bot API 10.0+)."""
-        fn = getattr(self.adapter, "send_live_photo", None)
+        fn = self._resolve_adapter_method("send_live_photo")
         if fn is None:
             raise AttributeError("Current adapter does not support send_live_photo.")
         sent = await fn(
@@ -946,7 +957,7 @@ class Context:
         **kwargs: Any,
     ) -> Context:
         """Reply with an interactive checklist (Bot API 9.1+)."""
-        fn = getattr(self.adapter, "send_checklist", None)
+        fn = self._resolve_adapter_method("send_checklist")
         if fn is None:
             raise AttributeError("Current adapter does not support send_checklist.")
         sent = await fn(
@@ -971,7 +982,7 @@ class Context:
         **kwargs: Any,
     ) -> Context:
         """Reply to an incoming guest_message using its guest_query_id (Bot API 10.0+)."""
-        fn = getattr(self.adapter, "answer_guest_query", None)
+        fn = self._resolve_adapter_method("answer_guest_query")
         if fn is None:
             raise AttributeError("Current adapter does not support answer_guest_query.")
         raw = self.message.raw if isinstance(self.message.raw, dict) else {}

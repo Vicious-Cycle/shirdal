@@ -46,8 +46,16 @@ class AntiFloodAdapter:
         self.stats = FloodStats()
         self._semaphore = asyncio.Semaphore(self.config.max_concurrent)
         self._chat_locks: dict[int | str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
         self._last_chat_call: dict[int | str, float] = {}
         self._global_cooldown_until: float = 0.0
+
+    @property
+    def raw(self) -> TransportAdapter:
+        return self.inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
 
     @property
     def is_connected(self) -> bool:

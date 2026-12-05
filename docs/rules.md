@@ -1,6 +1,6 @@
 # Core Rules & Differences
 
-> Auto-generated from `shirdal v1.1.7`.
+> Auto-generated from `shirdal v1.1.8`.
 
 ## Critical Rules (Read Before Writing Any Code)
 
@@ -14,4 +14,17 @@
 5. **Interactive Conversations (`ctx.ask` & FSM):**
    - `reply = await ctx.ask("Your name?", timeout=60.0)` waits for the user's next message in the same chat, passes it through middlewares (antiflood/blacklist), and temporarily releases concurrency/chat locks while waiting.
    - `FSMStrategy.USER_IN_TOPIC` isolates state by `(chat_id, user_id, topic_id)`.
-6. **Testing Without a Token:** Use `MockAdapter`: push events with `ev = await adapter.push_incoming(text, chat_id=1, sender_id=10, is_outgoing=False)` (note `is_outgoing=False` for incoming messages!) and dispatch via `await bot.dispatcher.dispatch(ev, adapter)` + `await asyncio.sleep(0.05)`.
+6. **Operator Precedence with `F`:** Always wrap `F` comparisons in parentheses when combining with `&` or `|`: `(F.text == "a") | (F.text == "b")` — **never** `F.text == "a" | F.text == "b"` (in Python `|` binds tighter than `==`).
+7. **Callbacks, `ctx.ask()`, Streaming & Chat Cache:**
+   - Answer callback queries with `await ctx.answer("OK", show_alert=True)` (alias `ctx.answer_callback(...)` also exists).
+   - `ctx.ask(...)` raises `asyncio.TimeoutError` on timeout.
+   - `ctx.stream(...)` automatically falls back to `send_message` + `edit_message` if the adapter lacks `send_message_draft`.
+   - `await ctx.get_chat()` caches in `SQLiteStorage`/`RedisStorage`/`MySQLStorage` (`MemoryStorage` is FSM-only); `CachedChat` exposes both `.id` and `.chat_id`.
+   - `Shirdal(..., per_chat_lock=True, stop_on_match=True)` configures locking and routing directly.
+8. **Decorators & RBAC (`@require_role`, `@policy`, `Depends`):**
+   - Decorator order: `@router.on_command(...)` / `@bot.on(...)` outermost, then `@require_role(...)` / `@policy(...)`, with `Depends(...)` on handler parameters.
+   - `RoleResolver` is `Callable[[Context], set[str] | list[str] | str | None]` (or awaitable); role names are compared case-insensitively (`.lower()`).
+9. **Testing Without a Token (`MockAdapter`):**
+   - Pass `is_outgoing=False` in `await adapter.push_incoming(text, chat_id=1, sender_id=10, is_outgoing=False)` and dispatch via `await bot.dispatcher.dispatch(ev, adapter)`.
+   - For callbacks on `MockAdapter`, set both `ev.message.callback_data = "..."` and `ev.message.callback_id = "cb1"`.
+   - `reply_markup` passed to `ctx.reply(..., reply_markup=kb)` is recorded at `adapter.sent_messages[-1].raw["reply_markup"]`.

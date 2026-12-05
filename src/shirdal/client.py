@@ -38,6 +38,8 @@ class Shirdal:
         reload_interval: float = 1.0,
         storage: FSMStorage | None = None,
         fsm_strategy: FSMStrategy = FSMStrategy.USER_IN_CHAT,
+        per_chat_lock: bool = False,
+        stop_on_match: bool = False,
         startup_banner: bool = True,
     ) -> None:
         self.raw_adapter = adapter
@@ -49,7 +51,13 @@ class Shirdal:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._heartbeat_task: asyncio.Task[Any] | None = None
         self._startup_info_task: asyncio.Task[Any] | None = None
-        self.dispatcher = Dispatcher(task_pool=self._tasks, storage=storage, fsm_strategy=fsm_strategy)
+        self.dispatcher = Dispatcher(
+            task_pool=self._tasks,
+            storage=storage,
+            fsm_strategy=fsm_strategy,
+            per_chat_lock=per_chat_lock,
+            stop_on_match=stop_on_match,
+        )
         self.scheduler = Scheduler(self)
         self._running = False
         self._active_plugin_scope: str | None = None

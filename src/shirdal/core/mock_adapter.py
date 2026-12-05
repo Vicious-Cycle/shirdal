@@ -113,6 +113,7 @@ class MockAdapter:
     ) -> MessageEvent:
         self._maybe_raise_flood()
         self._next_msg_id += 1
+        raw_data = {"reply_markup": reply_markup, **kwargs} if (reply_markup is not None or kwargs) else None
         msg = MessageEvent(
             id=self._next_msg_id,
             chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
@@ -120,6 +121,7 @@ class MockAdapter:
             text=text,
             reply_to_id=reply_to,
             is_outgoing=True,
+            raw=raw_data,
         )
         self.sent_messages.append(msg)
         return msg
@@ -135,12 +137,14 @@ class MockAdapter:
         **kwargs: Any,
     ) -> MessageEvent:
         self._maybe_raise_flood()
+        raw_data = {"reply_markup": reply_markup, **kwargs} if (reply_markup is not None or kwargs) else None
         msg = MessageEvent(
             id=message_id,
             chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
             sender=UserRef(id=0, is_self=True),
             text=text,
             is_outgoing=True,
+            raw=raw_data,
         )
         self.edited_messages.append(msg)
         return msg
@@ -382,7 +386,7 @@ class MockAdapter:
         self,
         chat_id: int | str,
         draft_id: int,
-        rich_msg: Any,
+        rich_msg: Any = None,
         **kwargs: Any,
     ) -> bool:
         self._maybe_raise_flood()

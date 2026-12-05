@@ -1,4 +1,4 @@
-# shirdal v1.1.7
+# shirdal v1.1.8
 
 > Fast, transport-agnostic, context-first Python framework for Telegram Bot API 10.5 and native MTProto 2.0.
 
