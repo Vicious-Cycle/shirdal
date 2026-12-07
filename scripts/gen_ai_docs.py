@@ -434,7 +434,7 @@ def build_llms_txt() -> str:
         "- Single top-level import: `from shirdal import ...`",
         "- Handler signature: `async def handler(ctx: Context) -> None`",
         "- Reply helper: `await ctx.reply(...)`",
-        "- Testing: `MockAdapter` + `await bot.process_pending()`",
+        "- Testing: `MockAdapter` + `await bot.dispatcher.dispatch(ev, adapter)`",
         "",
     ])
 

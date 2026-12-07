@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 import time
+import types
 from collections import OrderedDict
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -71,7 +72,7 @@ class AdaptiveStreamRenderer:
         draft_fn = getattr(ctx.adapter, "send_message_draft", None) if self.use_draft else None
         draft_id = int(time.monotonic() * 1000) & 0x7FFFFFFF or 1
 
-        async def _flush(final: bool = False) -> None:
+        async def _flush(final: bool = False, _retries: int = 0) -> None:
             nonlocal buffer, last_sent_text, last_flush, interval, msg_id, draft_active
             while len(buffer) > _TELEGRAM_MAX_LEN:
                 head, tail = _split_chunk(buffer, _TELEGRAM_MAX_LEN)
@@ -114,9 +115,9 @@ class AdaptiveStreamRenderer:
                 if m := _FLOOD_RE.search(err):
                     wait_s = int(m.group(1))
                     interval = min(self.max_interval, max(interval * 2.0, float(wait_s)))
-                    if final:
+                    if final and _retries < 3:
                         await asyncio.sleep(min(wait_s, self.max_interval))
-                        await _flush(final=True)
+                        await _flush(final=True, _retries=_retries + 1)
                     return
                 if final:
                     raise
@@ -150,7 +151,7 @@ def _type_to_json_schema(ann: Any) -> dict[str, Any]:
                 break
 
     origin = get_origin(ann)
-    if origin is Union:
+    if origin in (Union, types.UnionType):
         non_none = [a for a in get_args(ann) if a is not type(None)]
         if len(non_none) == 1:
             schema = _type_to_json_schema(non_none[0])
@@ -408,6 +409,22 @@ class AgentRunner:
             messages = self.memory.get(ctx.chat_id, system_prompt=self.system_prompt)
             resp = await self.model(messages, tool_schemas)
             if resp.tool_calls:
+                self.memory.append(
+                    ctx.chat_id,
+                    "assistant",
+                    resp.text or "",
+                    tool_calls=[
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments if isinstance(tc.arguments, str) else json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in resp.tool_calls
+                    ],
+                )
                 for tc in resp.tool_calls:
                     out = await self.tools.execute(tc.name, tc.arguments, ctx=ctx)
                     self.memory.append(
@@ -423,7 +440,8 @@ class AgentRunner:
                 final_text = await self.renderer.stream(ctx, resp.stream)
             else:
                 final_text = resp.text
-                await ctx.adapter.send_message(ctx.chat_id, final_text, parse_mode=self.renderer.parse_mode)
+                if final_text:
+                    await ctx.adapter.send_message(ctx.chat_id, final_text, parse_mode=self.renderer.parse_mode)
             self.memory.append(ctx.chat_id, "assistant", final_text)
             return final_text
 

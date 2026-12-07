@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+from urllib.parse import parse_qs
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -164,6 +166,79 @@ class _StudioCaptureAdapter:
     async def send_voice(self, chat_id: int | str, voice: Any, *, caption: str = "", **kwargs: Any) -> MessageEvent:
         return await self._capture_media(chat_id, "voice", str(voice), caption, **kwargs)
 
+    @staticmethod
+    def _media_label(media: Any) -> str:
+        if isinstance(media, (bytes, bytearray)):
+            return "bytes"
+        if hasattr(media, "name"):
+            return str(media.name)
+        return str(media)
+
+    async def send_media(
+        self,
+        chat_id: int | str,
+        media: Any,
+        *,
+        caption: str | None = None,
+        reply_to: int | None = None,
+        parse_mode: str | None = "html",
+        media_type: str | None = None,
+        **kwargs: Any,
+    ) -> MessageEvent:
+        del parse_mode
+        return await self._capture_media(
+            chat_id,
+            media_type or "document",
+            self._media_label(media),
+            caption or "",
+            reply_to=reply_to,
+            **kwargs,
+        )
+
+    async def send_album(
+        self,
+        chat_id: int | str,
+        media_items: Any,
+        *,
+        caption: str | None = None,
+        reply_to: int | None = None,
+        parse_mode: str | None = "html",
+    ) -> list[MessageEvent]:
+        del parse_mode
+        out: list[MessageEvent] = []
+        for idx, item in enumerate(media_items):
+            out.append(
+                await self._capture_media(
+                    chat_id,
+                    "document",
+                    self._media_label(item),
+                    caption if idx == 0 and caption else "",
+                    reply_to=reply_to,
+                )
+            )
+        return out
+
+    async def send_rich_message(self, chat_id: int | str, rich_message: dict[str, Any], **kwargs: Any) -> MessageEvent:
+        return await self.send_message(chat_id, json.dumps(rich_message, ensure_ascii=False), **kwargs)
+
+    async def send_ephemeral_message(self, chat_id: int | str | None, text: str, **kwargs: Any) -> MessageEvent:
+        return await self.send_message(chat_id or 0, text, **kwargs)
+
+    async def send_message_draft(self, chat_id: int | str, draft_id: int, text: str, **kwargs: Any) -> bool:
+        del kwargs
+        self._emit({"action": "draft", "chat_id": int(chat_id), "draft_id": draft_id, "text": text})
+        return True
+
+    async def send_poll(self, chat_id: int | str, question: str, options: list[Any], **kwargs: Any) -> MessageEvent:
+        del kwargs
+        return await self.send_message(chat_id, f"[Poll] {question}: {', '.join(str(o) for o in options)}")
+
+    async def send_reaction(self, chat_id: int | str, message_id: int, emoji: str | None = None) -> None:
+        self._emit({"action": "reaction", "chat_id": int(chat_id), "message_id": int(message_id), "emoji": emoji})
+
+    async def get_chat(self, chat_id: int | str) -> ChatRef:
+        return ChatRef(id=int(chat_id), type=self._chat_type)
+
     async def send_chat_action(self, chat_id: int | str, action: str) -> bool:
         self._emit({"action": "chat_action", "chat_id": int(chat_id), "chat_action": action})
         return True
@@ -203,11 +278,13 @@ class ShirdalStudio:
         metrics: MTProtoMetrics | None = None,
         host: str = "127.0.0.1",
         port: int = 8765,
+        token: str | None = None,
     ) -> None:
         self.dispatcher = dispatcher
         self.metrics = metrics or MTProtoMetrics()
         self.host = host
         self.port = int(port)
+        self.token = token
         self.history: deque[dict[str, Any]] = deque(maxlen=200)
         self._prom = PrometheusExporter()
         self._server: asyncio.AbstractServer | None = None
@@ -334,9 +411,13 @@ class ShirdalStudio:
             ctype = "application/json; charset=utf-8"
             resp_body: bytes
 
+            headers: dict[str, str] = {}
             content_len = 0
             bad_content_length = False
             for line in lines[1:]:
+                if ":" in line:
+                    hk, hv = line.split(":", 1)
+                    headers[hk.strip().lower()] = hv.strip()
                 if line.lower().startswith("content-length:"):
                     try:
                         content_len = int(line.split(":", 1)[1].strip())
@@ -359,7 +440,19 @@ class ShirdalStudio:
                     status = "400 Bad Request"
                     resp_body = json.dumps({"error": "Incomplete request body"}).encode("utf-8")
                 else:
-                    if method == "GET" and path == "/":
+                    authorized = True
+                    if self.token and (path.startswith("/api/") or path == "/metrics"):
+                        auth_hdr = headers.get("authorization", "")
+                        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+                        q_tok = ""
+                        if "?" in raw_path:
+                            q_tok = (parse_qs(raw_path.split("?", 1)[1]).get("token") or [""])[0]
+                        supplied = headers.get("x-studio-token") or bearer or q_tok
+                        authorized = bool(supplied) and hmac.compare_digest(supplied, self.token)
+                    if not authorized:
+                        status = "401 Unauthorized"
+                        resp_body = json.dumps({"error": "Unauthorized"}).encode("utf-8")
+                    elif method == "GET" and path == "/":
                         asset = self._read_static("index.html")
                         if asset is not None:
                             ctype, resp_body = asset

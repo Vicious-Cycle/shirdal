@@ -78,6 +78,39 @@ class HydrogramAdapter:
                 )
             )
 
+        if hasattr(self._client, "on_callback_query"):
+            @self._client.on_callback_query()
+            async def _on_callback_query(_: Any, cb: Any) -> None:
+                msg_raw = getattr(cb, "message", None)
+                from_user = getattr(cb, "from_user", None)
+                uid = int(getattr(from_user, "id", 0) or 0)
+                cid = int(getattr(getattr(msg_raw, "chat", None), "id", 0) or uid)
+                mid = int(getattr(msg_raw, "id", 0) or 0)
+                msg = MessageEvent(
+                    id=mid,
+                    chat=ChatRef(id=cid),
+                    sender=UserRef(id=uid, username=getattr(from_user, "username", None), first_name=getattr(from_user, "first_name", None)) if uid else None,
+                    callback_id=str(getattr(cb, "id", "")),
+                    callback_data=getattr(cb, "data", None),
+                    raw=cb,
+                )
+                await self._queue.put(UpdateEvent(type=EventType.CALLBACK_QUERY, message=msg, raw=cb))
+
+        if hasattr(self._client, "on_inline_query"):
+            @self._client.on_inline_query()
+            async def _on_inline_query(_: Any, iq: Any) -> None:
+                from_user = getattr(iq, "from_user", None)
+                uid = int(getattr(from_user, "id", 0) or 0)
+                msg = MessageEvent(
+                    id=0,
+                    chat=ChatRef(id=uid, type="private"),
+                    sender=UserRef(id=uid, username=getattr(from_user, "username", None), first_name=getattr(from_user, "first_name", None)) if uid else None,
+                    inline_query_id=str(getattr(iq, "id", "")),
+                    inline_query=str(getattr(iq, "query", "") or ""),
+                    raw=iq,
+                )
+                await self._queue.put(UpdateEvent(type=EventType.INLINE_QUERY, message=msg, raw=iq))
+
     @property
     def is_connected(self) -> bool:
         return self._connected
@@ -106,6 +139,84 @@ class HydrogramAdapter:
                 break
             yield event
 
+    @staticmethod
+    def _convert_reply_markup(reply_markup: Any) -> Any:
+        if not isinstance(reply_markup, dict):
+            return reply_markup
+        try:
+            from hydrogram.types import (  # type: ignore[import-not-found]
+                ForceReply,
+                InlineKeyboardButton,
+                InlineKeyboardMarkup,
+                KeyboardButton,
+                ReplyKeyboardMarkup,
+                ReplyKeyboardRemove,
+            )
+        except ImportError:
+            return reply_markup
+        if reply_markup.get("remove_keyboard"):
+            return ReplyKeyboardRemove(selective=bool(reply_markup.get("selective")))
+        if reply_markup.get("force_reply"):
+            return ForceReply(
+                selective=bool(reply_markup.get("selective")),
+                placeholder=reply_markup.get("input_field_placeholder"),
+            )
+        if "inline_keyboard" in reply_markup:
+            rows = []
+            for row in reply_markup.get("inline_keyboard") or []:
+                btns = []
+                for btn in row:
+                    if not isinstance(btn, dict):
+                        continue
+                    kw_b: dict[str, Any] = {}
+                    for k in ("url", "callback_data", "switch_inline_query", "switch_inline_query_current_chat"):
+                        if k in btn and btn[k] is not None:
+                            kw_b[k] = btn[k]
+                    btns.append(InlineKeyboardButton(str(btn.get("text", "")), **kw_b))
+                if btns:
+                    rows.append(btns)
+            return InlineKeyboardMarkup(rows) if rows else None
+        if "keyboard" in reply_markup:
+            rows = []
+            for row in reply_markup.get("keyboard") or []:
+                btns = []
+                for btn in row:
+                    if isinstance(btn, str):
+                        btns.append(KeyboardButton(btn))
+                    elif isinstance(btn, dict):
+                        btns.append(
+                            KeyboardButton(
+                                str(btn.get("text", "")),
+                                request_contact=bool(btn.get("request_contact")),
+                                request_location=bool(btn.get("request_location")),
+                            )
+                        )
+                if btns:
+                    rows.append(btns)
+            return ReplyKeyboardMarkup(
+                rows,
+                resize_keyboard=bool(reply_markup.get("resize_keyboard")),
+                one_time_keyboard=bool(reply_markup.get("one_time_keyboard")),
+                selective=bool(reply_markup.get("selective")),
+                placeholder=reply_markup.get("input_field_placeholder"),
+            ) if rows else None
+        return reply_markup
+
+    @staticmethod
+    def _map_parse_mode(parse_mode: str | None) -> Any:
+        if not parse_mode:
+            return None
+        pm = parse_mode.lower()
+        try:
+            from hydrogram.enums import ParseMode  # type: ignore[import-not-found]
+            if pm == "html":
+                return ParseMode.HTML
+            if pm in ("markdown", "markdownv2", "md"):
+                return ParseMode.MARKDOWN
+            return ParseMode.DISABLED
+        except ImportError:
+            return "html" if pm == "html" else ("markdown" if pm in ("markdown", "markdownv2", "md") else None)
+
     async def send_message(
         self,
         chat_id: int | str,
@@ -113,11 +224,24 @@ class HydrogramAdapter:
         *,
         reply_to: int | None = None,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        silent: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         try:
-            sent = await self._client.send_message(
-                chat_id, text, reply_to_message_id=reply_to
-            )
+            kw: dict[str, Any] = {
+                "reply_to_message_id": reply_to,
+                "disable_web_page_preview": disable_preview,
+                "disable_notification": silent,
+                **kwargs,
+            }
+            pm = self._map_parse_mode(parse_mode)
+            if pm is not None:
+                kw["parse_mode"] = pm
+            if reply_markup is not None:
+                kw["reply_markup"] = self._convert_reply_markup(reply_markup)
+            sent = await self._client.send_message(chat_id, text, **kw)
             return self._normalize_message(sent)
         except Exception as exc:
             raise self._map_error(exc) from exc
@@ -129,10 +253,63 @@ class HydrogramAdapter:
         text: str,
         *,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         try:
-            edited = await self._client.edit_message_text(chat_id, message_id, text)
+            kw: dict[str, Any] = {
+                "disable_web_page_preview": disable_preview,
+                **kwargs,
+            }
+            pm = self._map_parse_mode(parse_mode)
+            if pm is not None:
+                kw["parse_mode"] = pm
+            if reply_markup is not None:
+                kw["reply_markup"] = self._convert_reply_markup(reply_markup)
+            edited = await self._client.edit_message_text(chat_id, message_id, text, **kw)
             return self._normalize_message(edited)
+        except Exception as exc:
+            raise self._map_error(exc) from exc
+
+    async def answer_callback(
+        self,
+        callback_id: str,
+        text: str | None = None,
+        *,
+        show_alert: bool = False,
+        url: str | None = None,
+        cache_time: int | None = None,
+    ) -> bool:
+        try:
+            kw: dict[str, Any] = {"show_alert": show_alert}
+            if text is not None:
+                kw["text"] = text
+            if url is not None:
+                kw["url"] = url
+            if cache_time is not None:
+                kw["cache_time"] = int(cache_time)
+            return bool(await self._client.answer_callback_query(callback_id, **kw))
+        except Exception as exc:
+            raise self._map_error(exc) from exc
+
+    async def answer_inline_query(
+        self,
+        inline_query_id: str,
+        results: list[dict[str, Any]],
+        *,
+        cache_time: int = 300,
+        is_personal: bool = False,
+        next_offset: str | None = None,
+    ) -> bool:
+        try:
+            kw: dict[str, Any] = {
+                "cache_time": int(cache_time),
+                "is_personal": bool(is_personal),
+            }
+            if next_offset is not None:
+                kw["next_offset"] = next_offset
+            return bool(await self._client.answer_inline_query(inline_query_id, results, **kw))
         except Exception as exc:
             raise self._map_error(exc) from exc
 
@@ -158,15 +335,69 @@ class HydrogramAdapter:
         reply_to: int | None = None,
         parse_mode: str | None = "html",
         progress: Any = None,
+        media_type: str | None = None,
+        thumbnail: str | Path | bytes | None = None,
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        supports_streaming: bool | None = None,
+        title: str | None = None,
+        performer: str | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         try:
-            sent = await self._client.send_document(
-                chat_id,
-                media,
-                caption=caption,
-                reply_to_message_id=reply_to,
-                progress=progress,
-            )
+            kw: dict[str, Any] = {
+                "caption": caption,
+                "reply_to_message_id": reply_to,
+                "progress": progress,
+                **kwargs,
+            }
+            pm = self._map_parse_mode(parse_mode)
+            if pm is not None:
+                kw["parse_mode"] = pm
+            mtype = (media_type or "").lower()
+            if not mtype and isinstance(media, (str, Path)):
+                ext = Path(str(media)).suffix.lower()
+                if ext in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
+                    mtype = "photo"
+                elif ext in (".mp4", ".mov", ".mkv", ".webm"):
+                    mtype = "video"
+                elif ext in (".mp3", ".flac", ".wav", ".m4a"):
+                    mtype = "audio"
+                elif ext in (".ogg", ".oga", ".opus"):
+                    mtype = "voice"
+            if mtype == "photo":
+                sent = await self._client.send_photo(chat_id, media, **kw)
+            elif mtype == "video":
+                if duration is not None:
+                    kw["duration"] = duration
+                if width is not None:
+                    kw["width"] = width
+                if height is not None:
+                    kw["height"] = height
+                if supports_streaming is not None:
+                    kw["supports_streaming"] = supports_streaming
+                if thumbnail is not None:
+                    kw["thumb"] = thumbnail
+                sent = await self._client.send_video(chat_id, media, **kw)
+            elif mtype == "audio":
+                if duration is not None:
+                    kw["duration"] = duration
+                if title is not None:
+                    kw["title"] = title
+                if performer is not None:
+                    kw["performer"] = performer
+                if thumbnail is not None:
+                    kw["thumb"] = thumbnail
+                sent = await self._client.send_audio(chat_id, media, **kw)
+            elif mtype == "voice":
+                if duration is not None:
+                    kw["duration"] = duration
+                sent = await self._client.send_voice(chat_id, media, **kw)
+            else:
+                if thumbnail is not None:
+                    kw["thumb"] = thumbnail
+                sent = await self._client.send_document(chat_id, media, **kw)
             return self._normalize_message(sent)
         except Exception as exc:
             raise self._map_error(exc) from exc
@@ -183,8 +414,13 @@ class HydrogramAdapter:
         try:
             from hydrogram.types import InputMediaDocument  # type: ignore[import-not-found]
 
+            pm = self._map_parse_mode(parse_mode)
             group = [
-                InputMediaDocument(item, caption=caption if idx == 0 else "")
+                InputMediaDocument(
+                    item,
+                    caption=caption if idx == 0 else "",
+                    **({"parse_mode": pm} if pm is not None and idx == 0 else {}),
+                )
                 for idx, item in enumerate(media_items)
             ]
             sent_list = await self._client.send_media_group(
@@ -200,7 +436,10 @@ class HydrogramAdapter:
         *,
         destination: str | Path | None = None,
         progress: Any = None,
+        thumbnail: bool = False,
+        **kwargs: Any,
     ) -> Path | bytes:
+        del thumbnail, kwargs
         try:
             target = message.raw if message.raw is not None else message.id
             if destination is not None:

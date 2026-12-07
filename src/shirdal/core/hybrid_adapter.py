@@ -106,6 +106,15 @@ class HybridAdapter:
         reply_to: int | None = None,
         parse_mode: str | None = "html",
         progress: Any = None,
+        media_type: str | None = None,
+        thumbnail: str | Path | bytes | None = None,
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        supports_streaming: bool | None = None,
+        title: str | None = None,
+        performer: str | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         size = _media_size_bytes(media)
         target = (
@@ -120,6 +129,15 @@ class HybridAdapter:
             reply_to=reply_to,
             parse_mode=parse_mode,
             progress=progress,
+            media_type=media_type,
+            thumbnail=thumbnail,
+            duration=duration,
+            width=width,
+            height=height,
+            supports_streaming=supports_streaming,
+            title=title,
+            performer=performer,
+            **kwargs,
         )
 
     async def send_album(
@@ -146,16 +164,24 @@ class HybridAdapter:
         *,
         destination: str | Path | None = None,
         progress: Any = None,
+        thumbnail: bool = False,
+        **kwargs: Any,
     ) -> Path | bytes:
         try:
+            dl_kw: dict[str, Any] = dict(kwargs)
+            if thumbnail:
+                dl_kw["thumbnail"] = True
             return await self.primary.download_media(
-                message, destination=destination, progress=progress
+                message, destination=destination, progress=progress, **dl_kw
             )
         except Exception as exc:
             msg = str(exc).lower()
             if "file is too big" in msg or "too big" in msg or "20 mb" in msg or "20mb" in msg:
+                dl_kw2: dict[str, Any] = dict(kwargs)
+                if thumbnail:
+                    dl_kw2["thumbnail"] = True
                 return await self.mtproto.download_media(
-                    message, destination=destination, progress=progress
+                    message, destination=destination, progress=progress, **dl_kw2
                 )
             raise
 

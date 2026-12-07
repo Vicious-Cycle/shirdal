@@ -6,6 +6,7 @@ from typing import Any, overload
 
 from shirdal.core.events import EventType
 from shirdal.engine.context import Context
+from shirdal.engine.di import wrap_di_handler
 from shirdal.engine.dispatcher import ContextHandler, Dispatcher
 from shirdal.engine.filters import Filter, command, incoming
 from shirdal.guard.middleware import Middleware, NextHandler
@@ -19,9 +20,10 @@ class _RouterEntry:
 
 
 def _wrap_handler(handler: ContextHandler, middlewares: list[Middleware]) -> ContextHandler:
+    di_handler: ContextHandler = wrap_di_handler(handler)
     if not middlewares:
-        return handler
-    call_next: NextHandler = handler
+        return di_handler
+    call_next: NextHandler = di_handler
     for mw in reversed(middlewares):
         prev = call_next
 

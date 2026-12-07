@@ -446,8 +446,20 @@ class BotAPIAdapter:
                 "shipping_query",
                 "chat_join_request",
                 "message_reaction",
+                "message_reaction_count",
                 "my_chat_member",
                 "chat_member",
+                "chat_boost",
+                "removed_chat_boost",
+                "business_connection",
+                "business_message",
+                "edited_business_message",
+                "deleted_business_messages",
+                "purchased_paid_media",
+                "managed_bot",
+                "widget_query",
+                "shared_widget_query",
+                "stopped_message_generation",
             )
         )
         auto_prof = RuntimeProfile.auto()
@@ -525,6 +537,7 @@ class BotAPIAdapter:
 
         can_retry = method in _SAFE_RETRY_METHODS or method.startswith("get")
         max_attempts = 2 if can_retry else 1
+        conn_ok = False
         try:
             for attempt in range(max_attempts):
                 try:
@@ -544,13 +557,17 @@ class BotAPIAdapter:
                         raise
                     conn = self._new_connection(timeout)
             data = _json_loads(raw)
+            conn_ok = True
         except (http.client.HTTPException, OSError, ValueError) as exc:
             raise AdapterError(f"Bot API request failed ({method}): {exc}") from exc
         finally:
             if borrowed:
-                try:
-                    self._conn_pool.put_nowait(conn)
-                except queue.Full:
+                if conn_ok:
+                    try:
+                        self._conn_pool.put_nowait(conn)
+                    except queue.Full:
+                        conn.close()
+                else:
                     conn.close()
 
         if not data.get("ok", False):
@@ -816,15 +833,18 @@ class BotAPIAdapter:
         self._connected = False
         if self._poller_task is not None:
             self._poller_task.cancel()
+        if self._poll_conn is not None:
             try:
-                await self._poller_task
-            except asyncio.CancelledError:
+                self._poll_conn.close()
+            except Exception:
+                pass
+            self._poll_conn = None
+        if self._poller_task is not None:
+            try:
+                await asyncio.wait_for(self._poller_task, timeout=1.0)
+            except (asyncio.CancelledError, TimeoutError):
                 pass
             self._poller_task = None
-
-        if self._poll_conn is not None:
-            self._poll_conn.close()
-            self._poll_conn = None
 
         while True:
             try:
@@ -835,6 +855,9 @@ class BotAPIAdapter:
         if self._aiohttp_session is not None and not self._aiohttp_session.closed:
             await self._aiohttp_session.close()
             self._aiohttp_session = None
+
+        if getattr(self, "_executor", None) is not None:
+            self._executor.shutdown(wait=False)
 
         await self._queue.put(None)
 
@@ -874,6 +897,7 @@ class BotAPIAdapter:
                         exc,
                     )
                     self._connected = False
+                    await self._queue.put(None)
                     break
                 logger.warning("Bot API polling error: %s (retrying in %.1fs)", exc, backoff)
                 await asyncio.sleep(backoff)
@@ -914,6 +938,82 @@ class BotAPIAdapter:
                 message=self._normalize_message(upd["edited_channel_post"]),
                 raw=upd,
             )
+        if "business_message" in upd:
+            return UpdateEvent(
+                type=EventType.NEW_MESSAGE,
+                message=self._normalize_message(upd["business_message"]),
+                raw=upd,
+            )
+        if "edited_business_message" in upd:
+            return UpdateEvent(
+                type=EventType.EDIT_MESSAGE,
+                message=self._normalize_message(upd["edited_business_message"]),
+                raw=upd,
+            )
+        if "deleted_business_messages" in upd:
+            dbm = upd["deleted_business_messages"]
+            chat_raw = dbm.get("chat") or {}
+            msg = MessageEvent(
+                id=0,
+                chat=ChatRef(
+                    id=int(chat_raw.get("id", 0)),
+                    type=str(chat_raw.get("type", "private")),
+                    title=chat_raw.get("title") or chat_raw.get("username"),
+                ),
+                sender=None,
+                deleted_ids=[int(x) for x in dbm.get("message_ids", [])],
+                raw=dbm,
+            )
+            return UpdateEvent(type=EventType.DELETE_MESSAGE, message=msg, raw=upd)
+        if "widget_query" in upd or "shared_widget_query" in upd:
+            wq = upd.get("widget_query") or upd.get("shared_widget_query") or {}
+            from_raw = wq.get("from") or {}
+            uid = int(from_raw.get("id", 0))
+            msg = MessageEvent(
+                id=0,
+                chat=ChatRef(id=uid, type="private"),
+                sender=UserRef(
+                    id=uid,
+                    username=from_raw.get("username"),
+                    first_name=from_raw.get("first_name"),
+                ) if uid else None,
+                callback_id=str(wq.get("id", "")),
+                callback_data=wq.get("data"),
+                raw=wq,
+            )
+            return UpdateEvent(type=EventType.CALLBACK_QUERY, message=msg, raw=upd)
+        if "stopped_message_generation" in upd:
+            smg = upd["stopped_message_generation"]
+            chat_raw = smg.get("chat") or {}
+            msg = MessageEvent(
+                id=int(smg.get("message_id", 0)),
+                chat=ChatRef(id=int(chat_raw.get("id", 0)), type=str(chat_raw.get("type", "private"))),
+                sender=None,
+                raw=smg,
+            )
+            return UpdateEvent(type=EventType.RAW, message=msg, raw=upd)
+        if "managed_bot" in upd or "business_connection" in upd or "purchased_paid_media" in upd:
+            return UpdateEvent(type=EventType.RAW, raw=upd)
+        if "message_reaction_count" in upd:
+            mrc = upd["message_reaction_count"]
+            chat_raw = mrc.get("chat") or {}
+            msg = MessageEvent(
+                id=int(mrc.get("message_id", 0)),
+                chat=ChatRef(id=int(chat_raw.get("id", 0)), type=str(chat_raw.get("type", "private"))),
+                sender=None,
+                raw=mrc,
+            )
+            return UpdateEvent(type=EventType.MESSAGE_REACTION, message=msg, raw=upd)
+        if "chat_boost" in upd or "removed_chat_boost" in upd:
+            cb = upd.get("chat_boost") or upd.get("removed_chat_boost") or {}
+            chat_raw = cb.get("chat") or {}
+            msg = MessageEvent(
+                id=0,
+                chat=ChatRef(id=int(chat_raw.get("id", 0)), type=str(chat_raw.get("type", "supergroup"))),
+                sender=None,
+                raw=cb,
+            )
+            return UpdateEvent(type=EventType.CHAT_MEMBER, message=msg, raw=upd)
         if "callback_query" in upd:
             cb = upd["callback_query"]
             msg_raw = cb.get("message") or {}
@@ -1089,6 +1189,8 @@ class BotAPIAdapter:
         ts = msg.get("date")
         dt = datetime.fromtimestamp(int(ts), tz=timezone.utc) if ts is not None else datetime.now(timezone.utc)
 
+        thread_raw = msg.get("message_thread_id")
+        message_thread_id = int(thread_raw) if thread_raw is not None else None
         return MessageEvent(
             id=int(msg.get("message_id", 0)),
             chat=chat,
@@ -1096,6 +1198,7 @@ class BotAPIAdapter:
             text=msg.get("text") or msg.get("caption") or "",
             media=media,
             reply_to_id=reply_to_id,
+            message_thread_id=message_thread_id,
             is_outgoing=sender.is_self if sender is not None else False,
             date=dt,
             raw=msg,
@@ -1145,17 +1248,25 @@ class BotAPIAdapter:
         *,
         reply_to: int | None = None,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        silent: bool = False,
         reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
+            **kwargs,
         }
         pm = self._map_parse_mode(parse_mode)
         if pm:
             payload["parse_mode"] = pm
         if reply_to is not None:
             payload["reply_parameters"] = {"message_id": reply_to}
+        if disable_preview:
+            payload["link_preview_options"] = {"is_disabled": True}
+        if silent:
+            payload["disable_notification"] = True
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         res = await self._call("sendMessage", payload)
@@ -1168,14 +1279,16 @@ class BotAPIAdapter:
         text: str = "",
         *,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
         reply_markup: dict[str, Any] | None = None,
         rich_message: dict[str, Any] | None = None,
         inline_message_id: str | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         payload: dict[str, Any] = (
-            {"inline_message_id": inline_message_id}
+            {"inline_message_id": inline_message_id, **kwargs}
             if inline_message_id
-            else {"chat_id": chat_id, "message_id": message_id}
+            else {"chat_id": chat_id, "message_id": message_id, **kwargs}
         )
         if rich_message is not None:
             payload["rich_message"] = rich_message
@@ -1184,6 +1297,8 @@ class BotAPIAdapter:
             pm = self._map_parse_mode(parse_mode)
             if pm:
                 payload["parse_mode"] = pm
+        if disable_preview:
+            payload["link_preview_options"] = {"is_disabled": True}
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         try:
@@ -1258,9 +1373,13 @@ class BotAPIAdapter:
         supports_streaming: bool | None = None,
         title: str | None = None,
         performer: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         del progress
-        payload: dict[str, Any] = {"chat_id": chat_id}
+        payload: dict[str, Any] = {"chat_id": chat_id, **kwargs}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         if caption is not None:
             payload["caption"] = caption
         pm = self._map_parse_mode(parse_mode)
@@ -1393,9 +1512,22 @@ class BotAPIAdapter:
     ) -> Path | bytes:
         del progress
         if thumbnail:
-            raw_media = getattr(message.media, "raw", None) or {}
-            thumb_obj = raw_media.get("thumbnail") or raw_media.get("thumb") or {}
-            file_id = thumb_obj.get("file_id") if isinstance(thumb_obj, dict) else None
+            raw_msg = message.raw if isinstance(message.raw, dict) else {}
+            file_id = None
+            if isinstance(raw_msg.get("photo"), list) and raw_msg["photo"]:
+                file_id = raw_msg["photo"][0].get("file_id")
+            if not file_id:
+                for key in ("video", "document", "animation", "audio", "sticker", "video_note"):
+                    item = raw_msg.get(key)
+                    if isinstance(item, dict):
+                        thumb_obj = item.get("thumbnail") or item.get("thumb") or {}
+                        if isinstance(thumb_obj, dict) and thumb_obj.get("file_id"):
+                            file_id = thumb_obj["file_id"]
+                            break
+            if not file_id:
+                thumb_obj = raw_msg.get("thumbnail") or raw_msg.get("thumb") or {}
+                if isinstance(thumb_obj, dict):
+                    file_id = thumb_obj.get("file_id")
             if not file_id:
                 raise AdapterError("Message has no downloadable thumbnail")
         else:
@@ -1539,7 +1671,7 @@ class BotAPIAdapter:
         show_alert: bool = False,
         url: str | None = None,
         cache_time: int | None = None,
-    ) -> None:
+    ) -> bool:
         payload: dict[str, Any] = {
             "callback_query_id": callback_id,
             "show_alert": show_alert,
@@ -1550,11 +1682,11 @@ class BotAPIAdapter:
             payload["url"] = url
         if cache_time is not None:
             payload["cache_time"] = cache_time
-        await self._call("answerCallbackQuery", payload)
+        return bool(await self._call("answerCallbackQuery", payload))
 
     async def send_ephemeral_message(
         self,
-        chat_id: int | str,
+        chat_id: int | str | None,
         text: str,
         *,
         receiver_user_id: int | None = None,
@@ -1578,10 +1710,11 @@ class BotAPIAdapter:
             )
 
         payload: dict[str, Any] = {
-            "chat_id": chat_id,
             "text": text,
             "ephemeral_message_parameters": ephemeral_params,
         }
+        if chat_id is not None:
+            payload["chat_id"] = chat_id
         pm = self._map_parse_mode(parse_mode)
         if pm:
             payload["parse_mode"] = pm
@@ -1598,34 +1731,41 @@ class BotAPIAdapter:
         ephemeral_message_id: int,
         text: str,
         *,
+        receiver_user_id: int | None = None,
         parse_mode: str | None = "html",
         reply_markup: dict[str, Any] | None = None,
-    ) -> MessageEvent:
+    ) -> bool:
         """Edit an existing Bot API 10.2+ ephemeral message."""
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "ephemeral_message_id": int(ephemeral_message_id),
             "text": text,
         }
+        if receiver_user_id is not None:
+            payload["receiver_user_id"] = int(receiver_user_id)
         pm = self._map_parse_mode(parse_mode)
         if pm:
             payload["parse_mode"] = pm
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         res = await self._call("editEphemeralMessageText", payload)
-        return self._normalize_message(res)
+        return bool(res)
 
     async def delete_ephemeral_message(
         self,
         chat_id: int | str,
         ephemeral_message_id: int,
+        *,
+        receiver_user_id: int | None = None,
     ) -> bool:
         """Delete a Bot API 10.2+ ephemeral message."""
-        res = await self._call(
-            "deleteEphemeralMessage",
-            {"chat_id": chat_id, "ephemeral_message_id": int(ephemeral_message_id)},
-        )
-        return bool(res)
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "ephemeral_message_id": int(ephemeral_message_id),
+        }
+        if receiver_user_id is not None:
+            payload["receiver_user_id"] = int(receiver_user_id)
+        return bool(await self._call("deleteEphemeralMessage", payload))
 
     async def send_message_draft(
         self,
@@ -2452,6 +2592,7 @@ class BotAPIAdapter:
         self,
         guest_query_id: str,
         *,
+        result: dict[str, Any] | None = None,
         text: str | None = None,
         rich_message: dict[str, Any] | None = None,
         parse_mode: str | None = None,
@@ -2459,16 +2600,35 @@ class BotAPIAdapter:
         **extra: Any,
     ) -> MessageEvent:
         """Reply to a guest_message update in a chat the bot has not joined (Bot API 10.0+)."""
-        payload: dict[str, Any] = {"guest_query_id": guest_query_id, **extra}
-        if text is not None:
-            payload["text"] = text
-        if rich_message is not None:
-            payload["rich_message"] = rich_message
-        if parse_mode is not None:
-            payload["parse_mode"] = parse_mode
-        if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
+        if result is None:
+            imc: dict[str, Any] = {}
+            if text is not None:
+                imc["message_text"] = text
+            if rich_message is not None:
+                imc["rich_message"] = rich_message
+            pm = self._map_parse_mode(parse_mode)
+            if pm:
+                imc["parse_mode"] = pm
+            result = {
+                "type": "article",
+                "id": "guest_reply",
+                "title": "Reply",
+                "input_message_content": imc,
+            }
+            if reply_markup is not None:
+                result["reply_markup"] = reply_markup
+        payload: dict[str, Any] = {"guest_query_id": guest_query_id, "result": result, **extra}
         res = await self._call("answerGuestQuery", payload)
+        if isinstance(res, dict) and "inline_message_id" in res and "message_id" not in res:
+            return MessageEvent(
+                id=0,
+                chat=ChatRef(id=0, type="private"),
+                sender=None,
+                text=text or "",
+                inline_message_id=res.get("inline_message_id"),
+                is_outgoing=True,
+                raw=res,
+            )
         return self._normalize_message(res)
 
     async def send_live_photo(
@@ -2541,26 +2701,31 @@ class BotAPIAdapter:
 
     async def answer_chat_join_request_query(
         self,
-        query_id: str,
+        chat_join_request_query_id: str,
         *,
+        result: str | None = None,
         approve: bool = True,
-        text: str | None = None,
     ) -> bool:
-        """Answer a join request verification query (Bot API 10.1+)."""
-        payload: dict[str, Any] = {"query_id": query_id, "approve": bool(approve)}
-        if text is not None:
-            payload["text"] = text
+        """Answer a join request verification query (Bot API 10.1+): result in {'approve','decline','queue'}."""
+        action = result if result is not None else ("approve" if approve else "decline")
+        payload: dict[str, Any] = {
+            "chat_join_request_query_id": chat_join_request_query_id,
+            "result": action,
+        }
         return bool(await self._call("answerChatJoinRequestQuery", payload))
 
     async def send_chat_join_request_web_app(
         self,
-        query_id: str,
-        url: str,
+        chat_join_request_query_id: str,
+        web_app_url: str,
         *,
         text: str | None = None,
     ) -> bool:
         """Send a verification Web App for a chat join request query (Bot API 10.1+)."""
-        payload: dict[str, Any] = {"query_id": query_id, "url": url}
+        payload: dict[str, Any] = {
+            "chat_join_request_query_id": chat_join_request_query_id,
+            "web_app_url": web_app_url,
+        }
         if text is not None:
             payload["text"] = text
         return bool(await self._call("sendChatJoinRequestWebApp", payload))
@@ -2568,10 +2733,17 @@ class BotAPIAdapter:
     async def send_widget(
         self,
         chat_id: int | str | None,
-        widget_url: str,
+        html: str,
         *,
+        width: int | None = None,
+        height: int | None = None,
+        public_data: str | None = None,
+        chat_data: str | None = None,
         data: str | None = None,
-        title: str | None = None,
+        caption: str | None = None,
+        parse_mode: str | None = None,
+        allow_queries: bool | None = None,
+        is_shared: bool | None = None,
         message_thread_id: int | None = None,
         reply_to: int | None = None,
         reply_markup: dict[str, Any] | None = None,
@@ -2581,13 +2753,27 @@ class BotAPIAdapter:
         **extra: Any,
     ) -> MessageEvent:
         """Send an interactive HTML Widget message (Bot API 10.4+)."""
-        payload: dict[str, Any] = {"widget_url": widget_url, **extra}
+        payload: dict[str, Any] = {"html": html, **extra}
         if chat_id is not None:
             payload["chat_id"] = chat_id
-        if data is not None:
-            payload["data"] = data
-        if title is not None:
-            payload["title"] = title
+        if width is not None:
+            payload["width"] = int(width)
+        if height is not None:
+            payload["height"] = int(height)
+        if public_data is not None:
+            payload["public_data"] = public_data
+        effective_chat_data = chat_data if chat_data is not None else data
+        if effective_chat_data is not None:
+            payload["chat_data"] = effective_chat_data
+        if caption is not None:
+            payload["caption"] = caption
+        pm = self._map_parse_mode(parse_mode)
+        if pm:
+            payload["parse_mode"] = pm
+        if allow_queries is not None:
+            payload["allow_queries"] = bool(allow_queries)
+        if is_shared is not None:
+            payload["is_shared"] = bool(is_shared)
         if message_thread_id is not None:
             payload["message_thread_id"] = int(message_thread_id)
         if reply_to is not None:
@@ -2608,7 +2794,12 @@ class BotAPIAdapter:
         chat_id: int | str,
         widget_id: str,
         *,
+        chat_data: str | None = None,
+        public_data: str | None = None,
         data: str | None = None,
+        caption: str | None = None,
+        parse_mode: str | None = None,
+        allow_queries: bool | None = None,
         message_thread_id: int | None = None,
         reply_to: int | None = None,
         reply_markup: dict[str, Any] | None = None,
@@ -2618,8 +2809,18 @@ class BotAPIAdapter:
     ) -> MessageEvent:
         """Send a shared HTML Widget instance (Bot API 10.4+)."""
         payload: dict[str, Any] = {"chat_id": chat_id, "widget_id": widget_id, **extra}
-        if data is not None:
-            payload["data"] = data
+        effective_chat_data = chat_data if chat_data is not None else data
+        if effective_chat_data is not None:
+            payload["chat_data"] = effective_chat_data
+        if public_data is not None:
+            payload["public_data"] = public_data
+        if caption is not None:
+            payload["caption"] = caption
+        pm = self._map_parse_mode(parse_mode)
+        if pm:
+            payload["parse_mode"] = pm
+        if allow_queries is not None:
+            payload["allow_queries"] = bool(allow_queries)
         if message_thread_id is not None:
             payload["message_thread_id"] = int(message_thread_id)
         if reply_to is not None:
@@ -2638,39 +2839,117 @@ class BotAPIAdapter:
         widget_query_id: str,
         *,
         data: str | None = None,
-        error_text: str | None = None,
         **extra: Any,
     ) -> bool:
         """Answer an incoming WidgetQuery or SharedWidgetQuery (Bot API 10.4+)."""
         payload: dict[str, Any] = {"widget_query_id": widget_query_id, **extra}
         if data is not None:
             payload["data"] = data
-        if error_text is not None:
-            payload["error_text"] = error_text
         return bool(await self._call("answerWidgetQuery", payload))
 
     async def edit_message_widget_data(
         self,
-        chat_id: int | str,
-        message_id: int,
-        data: str,
-    ) -> MessageEvent:
+        chat_id: int | str | None = None,
+        message_id: int | None = None,
+        data: str | None = None,
+        *,
+        chat_data: str | None = None,
+        public_data: str | None = None,
+        inline_message_id: str | None = None,
+    ) -> MessageEvent | bool:
         """Update the JSON/string state of a sent HTML Widget (Bot API 10.4+)."""
-        res = await self._call(
-            "editMessageWidgetData",
-            {"chat_id": chat_id, "message_id": int(message_id), "data": data},
+        payload: dict[str, Any] = (
+            {"inline_message_id": inline_message_id}
+            if inline_message_id
+            else {"chat_id": chat_id, "message_id": int(message_id or 0)}
         )
+        effective_chat_data = chat_data if chat_data is not None else data
+        if effective_chat_data is not None:
+            payload["chat_data"] = effective_chat_data
+        if public_data is not None:
+            payload["public_data"] = public_data
+        res = await self._call("editMessageWidgetData", payload)
+        if isinstance(res, bool):
+            return res
         return self._normalize_message(res)
 
     async def edit_shared_widget_data(
         self,
         widget_id: str,
-        data: str,
+        public_data: str,
+        *,
+        cache_time: int | None = None,
     ) -> bool:
         """Update the state of a shared HTML Widget (Bot API 10.4+)."""
+        payload: dict[str, Any] = {"widget_id": widget_id, "public_data": public_data}
+        if cache_time is not None:
+            payload["cache_time"] = int(cache_time)
+        return bool(await self._call("editSharedWidgetData", payload))
+
+    async def get_managed_bot_access_settings(self, user_id: int) -> dict[str, Any]:
+        """Get access settings for a managed bot (Bot API 10.5+)."""
+        res = await self._call("getManagedBotAccessSettings", {"user_id": int(user_id)})
+        return res if isinstance(res, dict) else {}
+
+    async def set_managed_bot_access_settings(
+        self, user_id: int, settings: dict[str, Any]
+    ) -> bool:
+        """Update access settings for a managed bot (Bot API 10.5+)."""
         return bool(
-            await self._call("editSharedWidgetData", {"widget_id": widget_id, "data": data})
+            await self._call(
+                "setManagedBotAccessSettings", {"user_id": int(user_id), **settings}
+            )
         )
+
+    async def get_user_personal_chat_messages(
+        self, user_id: int, *, offset: int | None = None, limit: int | None = None
+    ) -> list[MessageEvent]:
+        """Fetch messages from a user's personal chat (Bot API 10.5+)."""
+        payload: dict[str, Any] = {"user_id": int(user_id)}
+        if offset is not None:
+            payload["offset"] = int(offset)
+        if limit is not None:
+            payload["limit"] = int(limit)
+        res = await self._call("getUserPersonalChatMessages", payload)
+        if isinstance(res, list):
+            return [self._normalize_message(m) for m in res if isinstance(m, dict)]
+        return []
+
+    async def get_user_profile_audios(
+        self, user_id: int, *, offset: int | None = None, limit: int | None = None
+    ) -> dict[str, Any]:
+        """Get a list of profile audios for a user (Bot API 9.4+)."""
+        payload: dict[str, Any] = {"user_id": int(user_id)}
+        if offset is not None:
+            payload["offset"] = int(offset)
+        if limit is not None:
+            payload["limit"] = int(limit)
+        res = await self._call("getUserProfileAudios", payload)
+        return res if isinstance(res, dict) else {}
+
+    async def repost_story(
+        self,
+        business_connection_id: str,
+        from_chat_id: int | str,
+        from_story_id: int,
+        active_period: int,
+        *,
+        post_to_chat_page: bool | None = None,
+        protect_content: bool | None = None,
+    ) -> dict[str, Any]:
+        """Repost a story on behalf of a business account (Bot API 9.x+)."""
+        payload: dict[str, Any] = {
+            "business_connection_id": business_connection_id,
+            "from_chat_id": from_chat_id,
+            "from_story_id": int(from_story_id),
+            "active_period": int(active_period),
+        }
+        if post_to_chat_page is not None:
+            payload["post_to_chat_page"] = bool(post_to_chat_page)
+        if protect_content is not None:
+            payload["protect_content"] = bool(protect_content)
+        res = await self._call("repostStory", payload)
+        return res if isinstance(res, dict) else {}
 
     async def get_unique_gift(self, name: str) -> dict[str, Any]:
         """Look up a collectible UniqueGift by its slug/name (Bot API 10.4+)."""

@@ -65,6 +65,7 @@ class _Request:
     content_related: bool = True
     msg_id: int = 0
     resends: int = field(default=0)
+    wrapped: bool = False
 
 
 UpdateCallback = Callable[[bytes], Awaitable[None]]
@@ -383,17 +384,28 @@ class MTProtoSender:
             return []
         if len(payloads) == 1:
             return [await self.invoke(payloads[0], timeout=timeout)]
+        if self.rate_limiter is not None:
+            await self.rate_limiter.acquire()
+        self.metrics.rpc_total += len(payloads)
         loop = asyncio.get_running_loop()
         items: list[tuple[int, int, bytes]] = []
         reqs: list[_Request] = []
         for idx, raw_payload in enumerate(payloads):
             body = raw_payload
+            was_wrapped = False
             if idx == 0 and not self._inited and self.wrap_first is not None:
                 body = self.wrap_first(body)
                 self._inited = True
+                was_wrapped = True
             msg_id = self.state.next_msg_id()
             seq_no = self.state.next_seq_no(content_related=True)
-            req = _Request(payload=body, future=loop.create_future(), content_related=True, msg_id=msg_id)
+            req = _Request(
+                payload=body,
+                future=loop.create_future(),
+                content_related=True,
+                msg_id=msg_id,
+                wrapped=was_wrapped,
+            )
             self._pending[msg_id] = req
             items.append((msg_id, seq_no, body))
             reqs.append(req)
@@ -432,10 +444,11 @@ class MTProtoSender:
         await self._send_service(w.to_bytes())
 
     async def _send_request(self, req: _Request) -> None:
-        body = req.payload
-        if req.content_related and not self._inited and self.wrap_first is not None:
-            body = self.wrap_first(body)
+        if req.content_related and not req.wrapped and not self._inited and self.wrap_first is not None:
+            req.payload = self.wrap_first(req.payload)
+            req.wrapped = True
             self._inited = True
+        body = req.payload
         self._pending.pop(req.msg_id, None)
         msg_id, pkt = self.wire.pack_encrypted(body, content_related=req.content_related)
         req.msg_id = msg_id
@@ -496,26 +509,18 @@ class MTProtoSender:
             w.write_int(int(self.ping_interval * 2.5))
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[bytes] = loop.create_future()
-            msg_id: int | None = None
+            req = _Request(payload=w.to_bytes(), future=fut, content_related=True, wrapped=True)
             try:
-                payload = w.to_bytes()
-                msg_id, pkt = self.wire.pack_encrypted(payload, content_related=True)
-                self._pending[msg_id] = _Request(
-                    msg_id=msg_id,
-                    seq_no=0,
-                    payload=payload,
-                    future=fut,
-                )
-                await self.transport.send(pkt)
-                self.metrics.bytes_sent += len(pkt)
-                await asyncio.wait_for(fut, timeout=self.pong_timeout)
+                self._ensure_send_loop()
+                await self._send_queue.put((int(Priority.HIGH), next(self._queue_seq), req))
+                await asyncio.wait_for(asyncio.shield(fut), timeout=self.pong_timeout)
             except asyncio.CancelledError:
-                if msg_id is not None:
-                    self._pending.pop(msg_id, None)
+                if req.msg_id:
+                    self._pending.pop(req.msg_id, None)
                 raise
             except Exception as exc:  # noqa: BLE001
-                if msg_id is not None:
-                    self._pending.pop(msg_id, None)
+                if req.msg_id:
+                    self._pending.pop(req.msg_id, None)
                 _LOG.warning("MTProto keepalive ping/pong failed: %s", exc)
                 if self._running and self.reconnect_enabled:
                     try:

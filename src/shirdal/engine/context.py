@@ -206,6 +206,8 @@ class Context:
         "match",
         "_task_pool",
         "_dispatcher",
+        "_fsm_strategy",
+        "bot",
     )
 
     def __init__(
@@ -217,6 +219,7 @@ class Context:
         storage: FSMStorage | None = None,
         fsm_strategy: FSMStrategy = FSMStrategy.USER_IN_CHAT,
         dispatcher: Any = None,
+        bot: Any = None,
     ) -> None:
         self.message = message
         self.adapter = adapter
@@ -231,6 +234,19 @@ class Context:
         self.match: re.Match[str] | None = None
         self._task_pool = task_pool
         self._dispatcher = dispatcher
+        self._fsm_strategy = fsm_strategy
+        self.bot = bot
+
+    def _derive_context(self, message: MessageEvent) -> Context:
+        return Context(
+            message,
+            self.adapter,
+            task_pool=self._task_pool,
+            storage=self.state.storage,
+            fsm_strategy=self._fsm_strategy,
+            dispatcher=self._dispatcher,
+            bot=self.bot,
+        )
 
     async def ask(
         self,
@@ -332,12 +348,7 @@ class Context:
         )
         if auto_delete is not None and auto_delete >= 0:
             self._schedule_delete(sent.id, auto_delete)
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     async def send(
         self,
@@ -357,12 +368,7 @@ class Context:
         )
         if auto_delete is not None and auto_delete >= 0:
             self._schedule_delete(sent.id, auto_delete)
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     async def edit(
         self,
@@ -385,12 +391,7 @@ class Context:
         )
         if auto_delete is not None and auto_delete >= 0:
             self._schedule_delete(edited.id, auto_delete)
-        return Context(
-            edited,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(edited)
 
     async def delete(self, *, revoke: bool = True) -> int:
         return await self.adapter.delete_messages(
@@ -417,6 +418,7 @@ class Context:
         supports_streaming: bool | None = None,
         title: str | None = None,
         performer: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> Context:
         tracker = (
             ProgressTracker(progress, min_interval=progress_interval).report
@@ -438,15 +440,11 @@ class Context:
             supports_streaming=supports_streaming,
             title=title,
             performer=performer,
+            **({"reply_markup": reply_markup} if reply_markup is not None else {}),
         )
         if auto_delete is not None and auto_delete >= 0:
             self._schedule_delete(sent.id, auto_delete)
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     async def reply_album(
         self,
@@ -463,12 +461,7 @@ class Context:
             parse_mode=parse_mode,
         )
         return [
-            Context(
-                m,
-                self.adapter,
-                task_pool=self._task_pool,
-                storage=self.state.storage,
-            )
+            self._derive_context(m)
             for m in sent_list
         ]
 
@@ -675,7 +668,12 @@ class Context:
 
         async def _keep_alive() -> None:
             while not stop_flag:
-                await self.adapter.send_chat_action(self.chat_id, action)
+                try:
+                    await self.adapter.send_chat_action(self.chat_id, action)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
                 await asyncio.sleep(interval)
 
         task = asyncio.create_task(_keep_alive())
@@ -727,16 +725,18 @@ class Context:
         show_alert: bool = False,
         url: str | None = None,
         cache_time: int | None = None,
-    ) -> None:
+    ) -> bool:
         cb_id = self.message.callback_id
         if not cb_id:
-            return
+            return False
         fn = getattr(self.adapter, "answer_callback", None)
         if fn is None:
             raw_adapter = getattr(self.adapter, "raw", None)
             fn = getattr(raw_adapter, "answer_callback", None)
         if fn is not None:
-            await fn(cb_id, text, show_alert=show_alert, url=url, cache_time=cache_time)
+            res = await fn(cb_id, text, show_alert=show_alert, url=url, cache_time=cache_time)
+            return True if res is None else bool(res)
+        return False
 
     def _resolve_adapter_method(self, name: str) -> Any:
         fn = getattr(self.adapter, name, None)
@@ -769,12 +769,7 @@ class Context:
             parse_mode=parse_mode,
             reply_markup=reply_markup,
         )
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     def stream(
         self,
@@ -840,12 +835,7 @@ class Context:
             reply_to=self.message.id,
             reply_markup=reply_markup,
         )
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     def stream_rich(
         self,
@@ -872,10 +862,17 @@ class Context:
 
     async def reply_widget(
         self,
-        widget_url: str,
+        html: str,
         *,
+        width: int | None = None,
+        height: int | None = None,
+        public_data: str | None = None,
+        chat_data: str | None = None,
         data: str | None = None,
-        title: str | None = None,
+        caption: str | None = None,
+        parse_mode: str | None = None,
+        allow_queries: bool | None = None,
+        is_shared: bool | None = None,
         reply_markup: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> Context:
@@ -883,21 +880,23 @@ class Context:
         fn = self._resolve_adapter_method("send_widget")
         if fn is None:
             raise AttributeError("Current adapter does not support send_widget.")
+        kwargs.pop("title", None)
         sent = await fn(
             self.chat_id,
-            widget_url,
-            data=data,
-            title=title,
+            html,
+            width=width,
+            height=height,
+            public_data=public_data,
+            chat_data=chat_data if chat_data is not None else data,
+            caption=caption,
+            parse_mode=parse_mode,
+            allow_queries=allow_queries,
+            is_shared=is_shared,
             reply_to=self.message.id,
             reply_markup=reply_markup,
             **kwargs,
         )
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     async def reply_poll(
         self,
@@ -916,12 +915,7 @@ class Context:
             reply_to=self.message.id,
             **kwargs,
         )
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     async def reply_live_photo(
         self,
@@ -943,12 +937,7 @@ class Context:
             reply_to=self.message.id,
             **kwargs,
         )
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     async def reply_checklist(
         self,
@@ -967,12 +956,7 @@ class Context:
             reply_to=self.message.id,
             **kwargs,
         )
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)
 
     async def answer_guest(
         self,
@@ -990,9 +974,4 @@ class Context:
         if not gqid:
             raise ValueError("No guest_query_id found on this message.")
         sent = await fn(gqid, text=text, rich_message=rich_message, **kwargs)
-        return Context(
-            sent,
-            self.adapter,
-            task_pool=self._task_pool,
-            storage=self.state.storage,
-        )
+        return self._derive_context(sent)

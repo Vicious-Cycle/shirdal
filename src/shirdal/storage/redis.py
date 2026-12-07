@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from collections import defaultdict
 from typing import Any
 
 from shirdal.engine.fsm import FSMKey
@@ -20,6 +22,7 @@ class RedisStorage:
     ) -> None:
         self.prefix = prefix
         self.fsm_ttl = fsm_ttl
+        self._key_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         if client is not None:
             self._redis = client
         else:
@@ -54,21 +57,25 @@ class RedisStorage:
         return payload.get("state")
 
     async def set_state(self, key: FSMKey, state: str | None) -> None:
-        payload = await self._load_fsm(key)
-        payload["state"] = state
-        await self._save_fsm(key, payload)
+        rkey = self._fsm_key(key)
+        async with self._key_locks[rkey]:
+            payload = await self._load_fsm(key)
+            payload["state"] = state
+            await self._save_fsm(key, payload)
 
     async def get_data(self, key: FSMKey) -> dict[str, Any]:
         payload = await self._load_fsm(key)
         return dict(payload.get("data", {}))
 
     async def update_data(self, key: FSMKey, **kwargs: Any) -> dict[str, Any]:
-        payload = await self._load_fsm(key)
-        data = dict(payload.get("data", {}))
-        data.update(kwargs)
-        payload["data"] = data
-        await self._save_fsm(key, payload)
-        return data
+        rkey = self._fsm_key(key)
+        async with self._key_locks[rkey]:
+            payload = await self._load_fsm(key)
+            data = dict(payload.get("data", {}))
+            data.update(kwargs)
+            payload["data"] = data
+            await self._save_fsm(key, payload)
+            return data
 
     async def clear(self, key: FSMKey) -> None:
         await self._redis.delete(self._fsm_key(key))

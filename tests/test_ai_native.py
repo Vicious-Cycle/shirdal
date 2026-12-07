@@ -164,7 +164,7 @@ class AINativeTests(unittest.IsolatedAsyncioTestCase):
         final = await runner.run(ctx)
         self.assertIn("42", final)
         self.assertEqual(adapter.sent[-1], final)
-        self.assertEqual(len(runner.memory.get(30)), 3)  # user + tool + assistant
+        self.assertEqual(len(runner.memory.get(30)), 4)  # user + assistant(tool_calls) + tool + assistant
 
 
 if __name__ == "__main__":

@@ -45,9 +45,14 @@ def _seal_auth_key(auth_key: bytes, secret: str | bytes) -> bytes:
     if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
         ct = _shircrypt.ctr256_crypt(auth_key, enc_key, nonce)
     else:
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-        c = Cipher(algorithms.AES(enc_key), modes.CTR(nonce)).encryptor()
-        ct = c.update(auth_key) + c.finalize()
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            c = Cipher(algorithms.AES(enc_key), modes.CTR(nonce)).encryptor()
+            ct = c.update(auth_key) + c.finalize()
+        except ImportError as exc:
+            raise MTProtoCryptoError(
+                "Encrypted session requires shircrypt or cryptography."
+            ) from exc
     tag = hmac.new(mac_key, _SESSION_MAGIC + nonce + ct, hashlib.sha256).digest()
     return _SESSION_MAGIC + nonce + tag + ct
 
@@ -69,9 +74,14 @@ def _open_auth_key(blob: bytes, secret: str | bytes | None) -> bytes:
     from shirdal.mtproto.crypto import _shircrypt
     if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
         return _shircrypt.ctr256_crypt(ct, enc_key, nonce)
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    d = Cipher(algorithms.AES(enc_key), modes.CTR(nonce)).decryptor()
-    return d.update(ct) + d.finalize()
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        d = Cipher(algorithms.AES(enc_key), modes.CTR(nonce)).decryptor()
+        return d.update(ct) + d.finalize()
+    except ImportError as exc:
+        raise MTProtoCryptoError(
+            "Encrypted session requires shircrypt or cryptography."
+        ) from exc
 
 
 @dataclass(slots=True)

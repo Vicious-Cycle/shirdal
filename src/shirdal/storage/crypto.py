@@ -53,12 +53,21 @@ class SecretBox:
             raw = base64.urlsafe_b64decode(token.encode("ascii"))
         except Exception as exc:
             raise ValueError("Invalid encrypted token") from exc
-        if raw.startswith(_CTR_MAGIC) and len(raw) >= 51 and _shircrypt is not None:
+        if raw.startswith(_CTR_MAGIC) and len(raw) >= 51:
             nonce, mac, ct = raw[3:19], raw[19:51], raw[51:]
             expected = hmac.new(self._mac_key, _CTR_MAGIC + nonce + ct, hashlib.sha256).digest()
             if not hmac.compare_digest(mac, expected):
                 raise ValueError("Authentication failed: tampered or wrong key")
-            return _shircrypt.ctr256_crypt(ct, self._enc_key, nonce)
+            if _shircrypt is not None:
+                return _shircrypt.ctr256_crypt(ct, self._enc_key, nonce)
+            try:
+                from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                d = Cipher(algorithms.AES(self._enc_key), modes.CTR(nonce)).decryptor()
+                return d.update(ct) + d.finalize()
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Decrypting SC1 tokens requires shircrypt or cryptography."
+                ) from exc
         if len(raw) < 48:
             raise ValueError("Truncated encrypted token")
         nonce, mac, ct = raw[:16], raw[16:48], raw[48:]

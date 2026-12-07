@@ -648,21 +648,30 @@ class FakeTLSTransport(Obfuscated2Transport):
         hello_pkt, client_random = build_faketls_client_hello(self._secret, self.domain)
         await _BaseTCPTransport._write_raw(self, hello_pkt)
 
-        # Read ServerHello (0x16 0x03 0x03) + optional ChangeCipherSpec (0x14) + optional AppData
+        # Read ServerHello (0x16 0x03 0x03) + optional ChangeCipherSpec (0x14) + fake handshake AppData (0x17)
         server_hello_rec = await self._read_tls_record()
         if server_hello_rec[0] != 0x16:
             raise MTProtoTransportError(f"Expected TLS ServerHello record (0x16), got 0x{server_hello_rec[0]:02x}")
-        # Verify ServerHello Random HMAC if present (offset 5+4+2 = 11..43)
         if len(server_hello_rec) >= 43:
             srv_random = server_hello_rec[11:43]
             zeroed_srv = server_hello_rec[:11] + (b"\x00" * 32) + server_hello_rec[43:]
-            expected = hmac.new(self._secret, client_random + zeroed_srv, hashlib.sha256).digest()
-            if not hmac.compare_digest(srv_random, expected):
-                raise MTProtoTransportError("FakeTLS ServerHello HMAC verification failed.")
-
-        # Drain ChangeCipherSpec (0x14) / encrypted handshake AppData (0x17) sent in server flight
-        # Only consume immediate 0x14 record if server sends ChangeCipherSpec before MTProto data.
-        # Note: subsequent AppData records carry Obfuscated2 response bytes.
+            expected_single = hmac.new(self._secret, client_random + zeroed_srv, hashlib.sha256).digest()
+            if not hmac.compare_digest(srv_random, expected_single):
+                # Real MTProxy / mtg servers compute HMAC over the entire server flight
+                # (ServerHello + ChangeCipherSpec + fake encrypted handshake AppData 0x17).
+                flight = bytearray(zeroed_srv)
+                matched = False
+                for _ in range(4):
+                    rec = await asyncio.wait_for(self._read_tls_record(), timeout=self.timeout)
+                    flight.extend(rec)
+                    expected_flight = hmac.new(self._secret, client_random + bytes(flight), hashlib.sha256).digest()
+                    if hmac.compare_digest(srv_random, expected_flight):
+                        matched = True
+                        break
+                    if rec[0] == 0x17:
+                        continue
+                if not matched:
+                    raise MTProtoTransportError("FakeTLS ServerHello HMAC verification failed.")
 
     async def _read_tls_record(self) -> bytes:
         hdr = await _BaseTCPTransport._read_exact(self, 5, "TLS record header")

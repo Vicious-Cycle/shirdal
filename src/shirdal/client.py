@@ -58,6 +58,7 @@ class Shirdal:
             per_chat_lock=per_chat_lock,
             stop_on_match=stop_on_match,
         )
+        self.dispatcher._bot = self
         self.scheduler = Scheduler(self)
         self._running = False
         self._active_plugin_scope: str | None = None
@@ -70,7 +71,7 @@ class Shirdal:
         self._watcher_task: asyncio.Task[Any] | None = None
 
     def use(self, middleware: Middleware) -> Middleware:
-        return self.dispatcher.add_middleware(middleware)
+        return self.dispatcher.add_middleware(middleware, plugin_name=self._active_plugin_scope)
 
     def include_router(self, router: Router) -> Router:
         router.attach_to(self.dispatcher, plugin_name=self._active_plugin_scope)
@@ -144,7 +145,7 @@ class Shirdal:
 
     def on_error(self, func: ErrorHandler) -> ErrorHandler:
         """Register a global error handler receiving (ctx, exception)."""
-        return self.dispatcher.register_error_handler(func)
+        return self.dispatcher.register_error_handler(func, plugin_name=self._active_plugin_scope)
 
     def every(
         self,
@@ -351,6 +352,11 @@ class Shirdal:
             await asyncio.gather(self._watcher_task, return_exceptions=True)
             self._watcher_task = None
         if self._tasks:
+            pending = [t for t in list(self._tasks) if not t.done()]
+            if pending:
+                _, still_pending = await asyncio.wait(pending, timeout=0.1)
+                for t in still_pending:
+                    t.cancel()
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
             self._tasks.clear()
         await self.adapter.disconnect()

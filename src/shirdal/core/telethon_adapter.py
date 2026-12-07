@@ -88,6 +88,38 @@ class TelethonAdapter:
                 )
             )
 
+        if hasattr(events, "CallbackQuery"):
+            @self._client.on(events.CallbackQuery())
+            async def _on_callback_query(event: Any) -> None:
+                raw_data = getattr(event, "data", None)
+                cb_data = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, (bytes, bytearray)) else (str(raw_data) if raw_data is not None else None)
+                cid = int(getattr(event, "chat_id", 0) or 0)
+                uid = int(getattr(event, "sender_id", 0) or 0)
+                mid = int(getattr(event, "message_id", 0) or 0)
+                msg = MessageEvent(
+                    id=mid,
+                    chat=ChatRef(id=cid or uid),
+                    sender=UserRef(id=uid) if uid else None,
+                    callback_id=str(getattr(event, "id", "")),
+                    callback_data=cb_data,
+                    raw=event,
+                )
+                await self._queue.put(UpdateEvent(type=EventType.CALLBACK_QUERY, message=msg, raw=event))
+
+        if hasattr(events, "InlineQuery"):
+            @self._client.on(events.InlineQuery())
+            async def _on_inline_query(event: Any) -> None:
+                uid = int(getattr(event, "sender_id", 0) or 0)
+                msg = MessageEvent(
+                    id=0,
+                    chat=ChatRef(id=uid, type="private"),
+                    sender=UserRef(id=uid) if uid else None,
+                    inline_query_id=str(getattr(event, "id", "")),
+                    inline_query=str(getattr(event, "text", "") or ""),
+                    raw=event,
+                )
+                await self._queue.put(UpdateEvent(type=EventType.INLINE_QUERY, message=msg, raw=event))
+
     @property
     def is_connected(self) -> bool:
         return self._connected and self._client.is_connected()
@@ -131,6 +163,64 @@ class TelethonAdapter:
                 break
             yield event
 
+    @staticmethod
+    def _convert_reply_markup(reply_markup: Any) -> Any:
+        if not isinstance(reply_markup, dict):
+            return reply_markup
+        try:
+            from telethon import Button  # type: ignore[import-not-found]
+        except ImportError:
+            return reply_markup
+        if reply_markup.get("remove_keyboard"):
+            return Button.clear()
+        if reply_markup.get("force_reply"):
+            return Button.force_reply(
+                single_use=bool(reply_markup.get("one_time_keyboard")),
+                selective=bool(reply_markup.get("selective")),
+                placeholder=reply_markup.get("input_field_placeholder"),
+            )
+        if "inline_keyboard" in reply_markup:
+            rows = []
+            for row in reply_markup.get("inline_keyboard") or []:
+                btns = []
+                for btn in row:
+                    if not isinstance(btn, dict):
+                        continue
+                    text = str(btn.get("text", ""))
+                    if btn.get("url"):
+                        btns.append(Button.url(text, str(btn["url"])))
+                    elif "callback_data" in btn and btn["callback_data"] is not None:
+                        cb = btn["callback_data"]
+                        btns.append(Button.inline(text, cb if isinstance(cb, bytes) else str(cb).encode("utf-8")))
+                    elif "switch_inline_query_current_chat" in btn:
+                        btns.append(Button.switch_inline(text, str(btn["switch_inline_query_current_chat"] or ""), same_peer=True))
+                    elif "switch_inline_query" in btn:
+                        btns.append(Button.switch_inline(text, str(btn["switch_inline_query"] or ""), same_peer=False))
+                    else:
+                        btns.append(Button.inline(text, b""))
+                if btns:
+                    rows.append(btns)
+            return rows or None
+        if "keyboard" in reply_markup:
+            rows = []
+            for row in reply_markup.get("keyboard") or []:
+                btns = []
+                for btn in row:
+                    if isinstance(btn, str):
+                        btns.append(Button.text(btn, resize=bool(reply_markup.get("resize_keyboard")), single_use=bool(reply_markup.get("one_time_keyboard")), selective=bool(reply_markup.get("selective"))))
+                    elif isinstance(btn, dict):
+                        text = str(btn.get("text", ""))
+                        if btn.get("request_contact"):
+                            btns.append(Button.request_phone(text))
+                        elif btn.get("request_location"):
+                            btns.append(Button.request_location(text))
+                        else:
+                            btns.append(Button.text(text, resize=bool(reply_markup.get("resize_keyboard")), single_use=bool(reply_markup.get("one_time_keyboard")), selective=bool(reply_markup.get("selective"))))
+                if btns:
+                    rows.append(btns)
+            return rows or None
+        return reply_markup
+
     async def send_message(
         self,
         chat_id: int | str,
@@ -138,11 +228,22 @@ class TelethonAdapter:
         *,
         reply_to: int | None = None,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        silent: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         try:
-            sent = await self._client.send_message(
-                chat_id, text, reply_to=reply_to, parse_mode=parse_mode
-            )
+            kw: dict[str, Any] = {
+                "reply_to": reply_to,
+                "parse_mode": parse_mode,
+                "link_preview": not disable_preview,
+                "silent": silent,
+                **kwargs,
+            }
+            if reply_markup is not None:
+                kw["buttons"] = self._convert_reply_markup(reply_markup)
+            sent = await self._client.send_message(chat_id, text, **kw)
             return self._normalize_message(sent)
         except Exception as exc:
             raise self._map_error(exc) from exc
@@ -154,12 +255,65 @@ class TelethonAdapter:
         text: str,
         *,
         parse_mode: str | None = "html",
+        disable_preview: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
         try:
-            edited = await self._client.edit_message(
-                chat_id, message_id, text, parse_mode=parse_mode
-            )
+            kw: dict[str, Any] = {
+                "parse_mode": parse_mode,
+                "link_preview": not disable_preview,
+                **kwargs,
+            }
+            if reply_markup is not None:
+                kw["buttons"] = self._convert_reply_markup(reply_markup)
+            edited = await self._client.edit_message(chat_id, message_id, text, **kw)
             return self._normalize_message(edited)
+        except Exception as exc:
+            raise self._map_error(exc) from exc
+
+    async def answer_callback(
+        self,
+        callback_id: str,
+        text: str | None = None,
+        *,
+        show_alert: bool = False,
+        url: str | None = None,
+        cache_time: int | None = None,
+    ) -> bool:
+        try:
+            from telethon.tl import functions  # type: ignore[import-not-found]
+            params: dict[str, Any] = {"query_id": int(callback_id), "alert": bool(show_alert)}
+            if text is not None:
+                params["message"] = text
+            if url is not None:
+                params["url"] = url
+            if cache_time is not None:
+                params["cache_time"] = int(cache_time)
+            return bool(await self._client(functions.messages.SetBotCallbackAnswerRequest(**params)))
+        except Exception as exc:
+            raise self._map_error(exc) from exc
+
+    async def answer_inline_query(
+        self,
+        inline_query_id: str,
+        results: list[dict[str, Any]],
+        *,
+        cache_time: int = 300,
+        is_personal: bool = False,
+        next_offset: str | None = None,
+    ) -> bool:
+        try:
+            from telethon.tl import functions  # type: ignore[import-not-found]
+            params: dict[str, Any] = {
+                "query_id": int(inline_query_id),
+                "results": results,
+                "cache_time": int(cache_time),
+                "private": bool(is_personal),
+            }
+            if next_offset is not None:
+                params["next_offset"] = next_offset
+            return bool(await self._client(functions.messages.SetInlineBotResultsRequest(**params)))
         except Exception as exc:
             raise self._map_error(exc) from exc
 
@@ -185,15 +339,33 @@ class TelethonAdapter:
         reply_to: int | None = None,
         parse_mode: str | None = "html",
         progress: Any = None,
+        media_type: str | None = None,
+        thumbnail: str | Path | bytes | None = None,
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        supports_streaming: bool | None = None,
+        title: str | None = None,
+        performer: str | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
+        del media_type, duration, width, height, title, performer
         try:
+            send_kw: dict[str, Any] = {
+                "caption": caption,
+                "reply_to": reply_to,
+                "parse_mode": parse_mode,
+                "progress_callback": progress,
+                **kwargs,
+            }
+            if thumbnail is not None:
+                send_kw["thumb"] = thumbnail
+            if supports_streaming is not None:
+                send_kw["supports_streaming"] = supports_streaming
             sent = await self._client.send_file(
                 chat_id,
                 media,
-                caption=caption,
-                reply_to=reply_to,
-                parse_mode=parse_mode,
-                progress_callback=progress,
+                **send_kw,
             )
             return self._normalize_message(sent)
         except Exception as exc:
@@ -228,7 +400,10 @@ class TelethonAdapter:
         *,
         destination: str | Path | None = None,
         progress: Any = None,
+        thumbnail: bool = False,
+        **kwargs: Any,
     ) -> Path | bytes:
+        del thumbnail, kwargs
         try:
             target = message.raw if message.raw is not None else message.id
             if destination is not None:

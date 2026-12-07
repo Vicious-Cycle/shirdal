@@ -58,6 +58,8 @@ class PluginManager:
 
     async def load_plugin(self, path: Path) -> str:
         name = path.stem
+        # Validate syntax before unloading any currently healthy version of this plugin
+        compile(path.read_text(encoding="utf-8"), str(path), "exec")
         if name in self._plugins:
             await self.unload_plugin(name)
 

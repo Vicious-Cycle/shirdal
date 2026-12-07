@@ -160,7 +160,7 @@ def cmd_studio(args: argparse.Namespace) -> int:
             disp = ns["dispatcher"]
 
     async def _serve() -> None:
-        studio = ShirdalStudio(disp, host=args.host, port=args.port)
+        studio = ShirdalStudio(disp, host=args.host, port=args.port, token=args.token)
         port = await studio.start()
         print(f"Shirdal Studio running at http://{args.host}:{port}")
         try:
@@ -215,6 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_studio.add_argument("target", nargs="?", default=None, help="Optional path to main.py")
     p_studio.add_argument("--host", default="127.0.0.1", help="Bind host")
     p_studio.add_argument("--port", type=int, default=8765, help="Bind port")
+    p_studio.add_argument("--token", default=None, help="Optional access token for Studio API")
     p_studio.set_defaults(func=cmd_studio)
 
     return parser

@@ -12,6 +12,7 @@ so callers never touch bit masks.
 
 from __future__ import annotations
 
+import hashlib
 import marshal
 import os
 import re
@@ -353,18 +354,22 @@ def get_schema() -> Schema:
     override = os.environ.get("SHIRDAL_API_TL")
     if override and Path(override).is_file():
         return load_schema(override)
-    tl_size = SCHEMA_PATH.stat().st_size
+    tl_bytes = SCHEMA_PATH.read_bytes()
+    tl_size = len(tl_bytes)
+    tl_hash = hashlib.sha256(tl_bytes).hexdigest()
     if SCHEMA_CACHE_PATH.exists():
         try:
-            cached_size, layer, records = marshal.loads(SCHEMA_CACHE_PATH.read_bytes())
-            if cached_size == tl_size:
-                return Schema.from_compiled(records, layer)
+            cached = marshal.loads(SCHEMA_CACHE_PATH.read_bytes())
+            if len(cached) == 4:
+                cached_size, cached_hash, layer, records = cached
+                if cached_size == tl_size and cached_hash == tl_hash:
+                    return Schema.from_compiled(records, layer)
         except Exception:
             pass
-    schema = Schema(SCHEMA_PATH.read_text(encoding="utf-8"))
+    schema = Schema(tl_bytes.decode("utf-8"))
     try:
         layer, records = schema.to_compiled()
-        SCHEMA_CACHE_PATH.write_bytes(marshal.dumps((tl_size, layer, records), 4))
+        SCHEMA_CACHE_PATH.write_bytes(marshal.dumps((tl_size, tl_hash, layer, records), 4))
     except OSError:
         pass
     return schema

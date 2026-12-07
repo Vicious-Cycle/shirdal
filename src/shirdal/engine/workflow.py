@@ -74,8 +74,13 @@ class SQLiteWorkflowStore:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
+        self._lock = asyncio.Lock()
+        if str(db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        if str(db_path) != ":memory:":
+            from shirdal._fs import secure_file
+            secure_file(self.db_path)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute(
@@ -119,7 +124,7 @@ class SQLiteWorkflowStore:
             error=row[10],
         )
 
-    async def save_run(self, run: WorkflowRun) -> None:
+    def _save_run_sync(self, run: WorkflowRun) -> None:
         self._conn.execute(
             """
             INSERT INTO shirdal_workflows (
@@ -151,40 +156,53 @@ class SQLiteWorkflowStore:
         )
         self._conn.commit()
 
+    async def save_run(self, run: WorkflowRun) -> None:
+        async with self._lock:
+            await asyncio.to_thread(self._save_run_sync, run)
+
     async def get_run(self, run_id: str) -> WorkflowRun | None:
-        row = self._conn.execute(
-            """
-            SELECT run_id, workflow_name, chat_id, user_id, status,
-                   wait_kind, wait_key, wake_at, history_json, result_json, error
-            FROM shirdal_workflows WHERE run_id = ?
-            """,
-            (run_id,),
-        ).fetchone()
+        def _q() -> Any:
+            return self._conn.execute(
+                """
+                SELECT run_id, workflow_name, chat_id, user_id, status,
+                       wait_kind, wait_key, wake_at, history_json, result_json, error
+                FROM shirdal_workflows WHERE run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+        async with self._lock:
+            row = await asyncio.to_thread(_q)
         return self._row_to_run(row) if row is not None else None
 
     async def find_waiting_input(self, chat_id: int, user_id: int) -> WorkflowRun | None:
-        row = self._conn.execute(
-            """
-            SELECT run_id, workflow_name, chat_id, user_id, status,
-                   wait_kind, wait_key, wake_at, history_json, result_json, error
-            FROM shirdal_workflows
-            WHERE status = 'waiting' AND wait_kind = 'input' AND chat_id = ? AND user_id = ?
-            LIMIT 1
-            """,
-            (int(chat_id), int(user_id)),
-        ).fetchone()
+        def _q() -> Any:
+            return self._conn.execute(
+                """
+                SELECT run_id, workflow_name, chat_id, user_id, status,
+                       wait_kind, wait_key, wake_at, history_json, result_json, error
+                FROM shirdal_workflows
+                WHERE status = 'waiting' AND wait_kind = 'input' AND chat_id = ? AND user_id = ?
+                LIMIT 1
+                """,
+                (int(chat_id), int(user_id)),
+            ).fetchone()
+        async with self._lock:
+            row = await asyncio.to_thread(_q)
         return self._row_to_run(row) if row is not None else None
 
     async def list_due_timers(self, now: float) -> list[WorkflowRun]:
-        rows = self._conn.execute(
-            """
-            SELECT run_id, workflow_name, chat_id, user_id, status,
-                   wait_kind, wait_key, wake_at, history_json, result_json, error
-            FROM shirdal_workflows
-            WHERE status = 'waiting' AND wait_kind = 'sleep' AND wake_at IS NOT NULL AND wake_at <= ?
-            """,
-            (float(now),),
-        ).fetchall()
+        def _q() -> list[Any]:
+            return self._conn.execute(
+                """
+                SELECT run_id, workflow_name, chat_id, user_id, status,
+                       wait_kind, wait_key, wake_at, history_json, result_json, error
+                FROM shirdal_workflows
+                WHERE status = 'waiting' AND wait_kind = 'sleep' AND wake_at IS NOT NULL AND wake_at <= ?
+                """,
+                (float(now),),
+            ).fetchall()
+        async with self._lock:
+            rows = await asyncio.to_thread(_q)
         return [self._row_to_run(r) for r in rows]
 
 
@@ -238,6 +256,12 @@ class RedisWorkflowStore:
             cur = await self._redis.get(self._input_key(run.chat_id, run.user_id))
             if cur == run.run_id:
                 await self._redis.delete(self._input_key(run.chat_id, run.user_id))
+        timers_key = f"{self.prefix}timers"
+        if run.status == "waiting" and run.wait_kind == "sleep" and run.wake_at is not None:
+            if hasattr(self._redis, "zadd"):
+                await self._redis.zadd(timers_key, {run.run_id: float(run.wake_at)})
+        elif hasattr(self._redis, "zrem"):
+            await self._redis.zrem(timers_key, run.run_id)
 
     async def get_run(self, run_id: str) -> WorkflowRun | None:
         raw = await self._redis.get(self._run_key(run_id))
@@ -256,7 +280,16 @@ class RedisWorkflowStore:
         return None
 
     async def list_due_timers(self, now: float) -> list[WorkflowRun]:
-        return []
+        if not hasattr(self._redis, "zrangebyscore"):
+            return []
+        timers_key = f"{self.prefix}timers"
+        due_ids = await self._redis.zrangebyscore(timers_key, "-inf", float(now))
+        out: list[WorkflowRun] = []
+        for rid in due_ids or []:
+            run = await self.get_run(str(rid))
+            if run is not None and run.status == "waiting" and run.wait_kind == "sleep" and run.wake_at is not None and run.wake_at <= now:
+                out.append(run)
+        return out
 
 
 class WorkflowContext:
@@ -281,6 +314,8 @@ class WorkflowContext:
         return self.run.run_id
 
     async def send(self, text: str, *, parse_mode: str | None = "html") -> Any:
+        if self.adapter is None:
+            raise RuntimeError("WorkflowContext.send() requires an adapter; pass adapter=... to signal().")
         return await self.adapter.send_message(self.chat_id, text, parse_mode=parse_mode)
 
     async def step(self, key: str, fn: Callable[[], Any]) -> Any:
@@ -312,6 +347,8 @@ class WorkflowContext:
             self._cursor += 1
             return str(entry["value"])
 
+        if self.adapter is None:
+            raise RuntimeError("WorkflowContext.ask() requires an adapter; pass adapter=... to signal().")
         await self.adapter.send_message(self.chat_id, prompt, parse_mode=parse_mode)
         self.run.status = "waiting"
         self.run.wait_kind = "input"
@@ -373,6 +410,7 @@ class WorkflowEngine:
         self.store: WorkflowStore = store or MemoryWorkflowStore()
         self._workflows: dict[str, Callable[[WorkflowContext], Awaitable[Any]]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._default_adapter: Any = None
 
     def workflow(self, name: str) -> Callable[[Callable[[WorkflowContext], Awaitable[Any]]], Callable[[WorkflowContext], Awaitable[Any]]]:
         def decorator(fn: Callable[[WorkflowContext], Awaitable[Any]]) -> Callable[[WorkflowContext], Awaitable[Any]]:
@@ -416,7 +454,7 @@ class WorkflowEngine:
         run.wait_kind = None
         run.wait_key = None
         await self.store.save_run(run)
-        await self._drive(run, adapter)
+        await self._drive(run, adapter if adapter is not None else self._default_adapter)
         return True
 
     async def tick_timers(self, adapter: Any, *, now: float | None = None) -> int:
@@ -450,6 +488,8 @@ class WorkflowEngine:
         await self._drive(run, ctx.adapter)
 
     async def _drive(self, run: WorkflowRun, adapter: Any) -> WorkflowRun:
+        if adapter is not None:
+            self._default_adapter = adapter
         lock = self._locks.setdefault(run.run_id, asyncio.Lock())
         async with lock:
             fn = self._workflows.get(run.workflow_name)

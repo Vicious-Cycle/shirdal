@@ -152,5 +152,42 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
             factorize_pq(17)
 
 
+
+    async def test_studio_serves_app_js_and_enforces_token(self) -> None:
+        from shirdal import Dispatcher
+        from shirdal.studio import ShirdalStudio
+
+        studio = ShirdalStudio(Dispatcher(), host="127.0.0.1", port=0, token="sec123")
+        port = await studio.start()
+        try:
+            # GET /studio_ui/app.js
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(f"GET /studio_ui/app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            await w.drain()
+            resp = await asyncio.wait_for(r.read(), timeout=2.0)
+            w.close()
+            head, _, body = resp.partition(b"\r\n\r\n")
+            self.assertEqual(int(head.split(b" ")[1]), 200)
+            self.assertGreater(len(body), 100)
+
+            # GET /api/routes without token -> 401
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            w2.write(f"GET /api/routes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            await w2.drain()
+            resp2 = await asyncio.wait_for(r2.read(), timeout=2.0)
+            w2.close()
+            self.assertEqual(int(resp2.partition(b"\r\n\r\n")[0].split(b" ")[1]), 401)
+
+            # GET /api/routes with X-Studio-Token -> 200
+            r3, w3 = await asyncio.open_connection("127.0.0.1", port)
+            w3.write(f"GET /api/routes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Studio-Token: sec123\r\nConnection: close\r\n\r\n".encode("ascii"))
+            await w3.drain()
+            resp3 = await asyncio.wait_for(r3.read(), timeout=2.0)
+            w3.close()
+            self.assertEqual(int(resp3.partition(b"\r\n\r\n")[0].split(b" ")[1]), 200)
+        finally:
+            await studio.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

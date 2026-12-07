@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,19 @@ from shirdal._fs import secure_file
 from shirdal.core.runtime import RuntimeProfile
 from shirdal.engine.fsm import FSMKey
 from shirdal.storage.base import CachedChat
+
+
+class _BoundedDict(OrderedDict):
+    def __init__(self, max_size: int = 10_000) -> None:
+        super().__init__()
+        self._max_size = max(1, int(max_size))
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if key in self:
+            self.move_to_end(key)
+        super().__setitem__(key, value)
+        while len(self) > self._max_size:
+            self.popitem(last=False)
 
 
 class SQLiteStorage:
@@ -34,8 +48,9 @@ class SQLiteStorage:
         self._init_schema()
         secure_file(self.db_path)
 
-        self._fsm_cache: dict[FSMKey, tuple[str | None, dict[str, Any]]] = {}
-        self._chat_cache: dict[int, CachedChat] = {}
+        self._max_cache_size = 10_000
+        self._fsm_cache: OrderedDict[FSMKey, tuple[str | None, dict[str, Any]]] = _BoundedDict(self._max_cache_size)
+        self._chat_cache: OrderedDict[int, CachedChat] = _BoundedDict(self._max_cache_size)
 
     def _apply_pragmas(self) -> None:
         self._conn.execute("PRAGMA journal_mode=WAL;")

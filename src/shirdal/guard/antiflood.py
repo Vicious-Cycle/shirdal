@@ -55,7 +55,20 @@ class AntiFloodAdapter:
         return self.inner
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self.inner, name)
+        attr = getattr(self.inner, name)
+        if not callable(attr):
+            return attr
+        import inspect
+        if not inspect.iscoroutinefunction(attr):
+            return attr
+
+        async def _guarded(*args: Any, **kwargs: Any) -> Any:
+            chat_id = kwargs.get("chat_id")
+            if chat_id is None and args and isinstance(args[0], int):
+                chat_id = args[0]
+            return await self._execute(chat_id, lambda: attr(*args, **kwargs))
+
+        return _guarded
 
     @property
     def is_connected(self) -> bool:
@@ -107,6 +120,7 @@ class AntiFloodAdapter:
         lock = self._chat_locks[chat_id] if chat_id is not None else None
 
         for attempt in range(self.config.max_retries + 1):
+            wait_after = 0.0
             async with self._semaphore:
                 if lock is not None:
                     async with lock:
@@ -121,15 +135,14 @@ class AntiFloodAdapter:
                                 or attempt >= self.config.max_retries
                             ):
                                 raise
-                            wait_time = exc.seconds + self.config.safety_buffer
+                            wait_after = exc.seconds + self.config.safety_buffer
                             self._global_cooldown_until = max(
                                 self._global_cooldown_until,
-                                time.monotonic() + wait_time,
+                                time.monotonic() + wait_after,
                             )
                             self.stats.flood_waits_handled += 1
                             self.stats.retries += 1
-                            self.stats.total_slept_seconds += wait_time
-                            await asyncio.sleep(wait_time)
+                            self.stats.total_slept_seconds += wait_after
                 else:
                     await self._wait_global_cooldown()
                     try:
@@ -141,15 +154,16 @@ class AntiFloodAdapter:
                             or attempt >= self.config.max_retries
                         ):
                             raise
-                        wait_time = exc.seconds + self.config.safety_buffer
+                        wait_after = exc.seconds + self.config.safety_buffer
                         self._global_cooldown_until = max(
                             self._global_cooldown_until,
-                            time.monotonic() + wait_time,
+                            time.monotonic() + wait_after,
                         )
                         self.stats.flood_waits_handled += 1
                         self.stats.retries += 1
-                        self.stats.total_slept_seconds += wait_time
-                        await asyncio.sleep(wait_time)
+                        self.stats.total_slept_seconds += wait_after
+            if wait_after > 0:
+                await asyncio.sleep(wait_after)
 
         raise RuntimeError("Unreachable retry loop exit")
 

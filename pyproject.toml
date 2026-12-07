@@ -23,7 +23,6 @@ classifiers = [
 ]
 dependencies = [
     "shircrypt>=1.1.0; sys_platform != 'android'",
-    "aiohttp>=3.10.0",
 ]
 
 [project.urls]
@@ -39,6 +38,7 @@ fast = [
     "uvloop>=0.23.0; sys_platform != 'win32'",
     "msgspec>=0.22.0",
     "shircrypt>=1.1.0",
+    "aiohttp>=3.10.0",
 ]
 telethon = ["telethon>=1.46.0"]
 hydrogram = ["hydrogram>=0.2.0"]

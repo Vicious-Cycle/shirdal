@@ -135,6 +135,15 @@ class _HTMLToEntities(html.parser.HTMLParser):
             ent = {"_": "messageEntityCustomEmoji", "document_id": int(a["emoji-id"] or 0)}
         elif t == "a" and a.get("href"):
             ent = {"_": "messageEntityTextUrl", "url": a["href"]}
+        if t == "code" and self._stack and self._stack[-1][0] == "pre":
+            cls = a.get("class") or ""
+            for token in cls.split():
+                if token.startswith("language-"):
+                    pre_ent = self._stack[-1][2]
+                    if pre_ent is not None and not pre_ent.get("language"):
+                        pre_ent["language"] = token[len("language-"):]
+                    break
+            ent = None
         self._stack.append((t, self._len, ent))
 
     def handle_endtag(self, tag: str) -> None:
@@ -146,7 +155,6 @@ class _HTMLToEntities(html.parser.HTMLParser):
                 if ent is not None and length > 0:
                     if ent["_"] == "messageEntityCode" and self.entities:
                         last = self.entities[-1]
-                        # <pre><code class="language-x"> collapses into pre
                         if last.get("_") == "messageEntityPre" and last["offset"] == start:
                             continue
                     ent.update(offset=start, length=length)
@@ -164,6 +172,73 @@ def parse_html(text: str) -> tuple[str, list[dict[str, Any]]]:
     p.close()
     ents = sorted(p.entities, key=lambda e: (e["offset"], -e["length"]))
     return "".join(p.parts), ents
+
+
+_MD_TOKEN_RE = re.compile(
+    r"```([A-Za-z0-9_+-]*)\n?(.*?)```"
+    r"|`([^`\n]+)`"
+    r"|\[([^\]]+)\]\(([^)]+)\)"
+    r"|\*\*(.+?)\*\*"
+    r"|\*(.+?)\*"
+    r"|__(.+?)__"
+    r"|_(.+?)_"
+    r"|~~(.+?)~~"
+    r"|~(.+?)~"
+    r"|\|\|(.+?)\|\|",
+    re.S,
+)
+
+
+def parse_markdown(text: str) -> tuple[str, list[dict[str, Any]]]:
+    parts: list[str] = []
+    ents: list[dict[str, Any]] = []
+    pos = 0
+    utf16_len = 0
+
+    def _u16(s: str) -> int:
+        return len(s.encode("utf-16-le")) // 2
+
+    for m in _MD_TOKEN_RE.finditer(text):
+        if m.start() > pos:
+            plain_chunk = text[pos:m.start()]
+            parts.append(plain_chunk)
+            utf16_len += _u16(plain_chunk)
+        g = m.groups()
+        if g[1] is not None:
+            content = g[1]
+            ent: dict[str, Any] = {"_": "messageEntityPre", "language": g[0] or ""}
+        elif g[2] is not None:
+            content = g[2]
+            ent = {"_": "messageEntityCode"}
+        elif g[3] is not None and g[4] is not None:
+            content = g[3]
+            ent = {"_": "messageEntityTextUrl", "url": g[4]}
+        elif g[5] is not None or g[6] is not None:
+            content = g[5] if g[5] is not None else g[6]
+            ent = {"_": "messageEntityBold"}
+        elif g[7] is not None:
+            content = g[7]
+            ent = {"_": "messageEntityUnderline"}
+        elif g[8] is not None:
+            content = g[8]
+            ent = {"_": "messageEntityItalic"}
+        elif g[9] is not None or g[10] is not None:
+            content = g[9] if g[9] is not None else g[10]
+            ent = {"_": "messageEntityStrike"}
+        else:
+            content = g[11] or ""
+            ent = {"_": "messageEntitySpoiler"}
+        clen = _u16(content)
+        if clen > 0:
+            ent["offset"] = utf16_len
+            ent["length"] = clen
+            ents.append(ent)
+        parts.append(content)
+        utf16_len += clen
+        pos = m.end()
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts), ents
 
 
 # ------------------------------------------------------------------- persistence
@@ -417,6 +492,7 @@ class NativeMTProtoAdapter:
         self._file_senders.clear()
         self._save_session()
         self._save_auth()
+        self.peers.close()
         await self._queue.put(None)
 
     def _spawn(self, coro: Any) -> None:
@@ -834,6 +910,60 @@ class NativeMTProtoAdapter:
                 )
         elif kind == "updateChannelTooLong":
             self._spawn(self._sync_channel(int(upd["channel_id"])))
+        elif kind in ("updateBotCallbackQuery", "updateInlineBotCallbackQuery") and emit:
+            raw_data = upd.get("data")
+            cb_data = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, (bytes, bytearray)) else (str(raw_data) if raw_data is not None else None)
+            uid = int(upd.get("user_id") or 0)
+            peer = upd.get("peer")
+            cid = marked_id(peer) if isinstance(peer, dict) else uid
+            mid = int(upd.get("msg_id") or 0) if isinstance(upd.get("msg_id"), int) else 0
+            ev_msg = MessageEvent(
+                id=mid,
+                chat=ChatRef(id=cid),
+                sender=UserRef(id=uid),
+                callback_id=str(upd.get("query_id", "")),
+                callback_data=cb_data,
+                raw=upd,
+            )
+            await self._queue.put(UpdateEvent(type=EventType.CALLBACK_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
+        elif kind == "updateBotInlineQuery" and emit:
+            uid = int(upd.get("user_id") or 0)
+            ev_msg = MessageEvent(
+                id=0,
+                chat=ChatRef(id=uid, type="private"),
+                sender=UserRef(id=uid),
+                inline_query_id=str(upd.get("query_id", "")),
+                inline_query=str(upd.get("query") or ""),
+                raw=upd,
+            )
+            await self._queue.put(UpdateEvent(type=EventType.INLINE_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
+        elif kind == "updateBotPrecheckoutQuery" and emit:
+            uid = int(upd.get("user_id") or 0)
+            ev_msg = MessageEvent(id=0, chat=ChatRef(id=uid, type="private"), sender=UserRef(id=uid), raw=upd)
+            await self._queue.put(UpdateEvent(type=EventType.PRE_CHECKOUT_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
+        elif kind == "updateBotShippingQuery" and emit:
+            uid = int(upd.get("user_id") or 0)
+            ev_msg = MessageEvent(id=0, chat=ChatRef(id=uid, type="private"), sender=UserRef(id=uid), raw=upd)
+            await self._queue.put(UpdateEvent(type=EventType.SHIPPING_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
+        elif kind == "updateBotChatInviteRequester" and emit:
+            uid = int(upd.get("user_id") or 0)
+            peer = upd.get("peer")
+            cid = marked_id(peer) if isinstance(peer, dict) else uid
+            ev_msg = MessageEvent(id=0, chat=ChatRef(id=cid), sender=UserRef(id=uid), raw=upd)
+            await self._queue.put(UpdateEvent(type=EventType.CHAT_JOIN_REQUEST, message=ev_msg, raw=upd, is_historical=is_historical))
+        elif kind == "updateMessageReactions" and emit:
+            peer = upd.get("peer")
+            cid = marked_id(peer) if isinstance(peer, dict) else 0
+            ev_msg = MessageEvent(id=int(upd.get("msg_id") or 0), chat=ChatRef(id=cid), sender=None, raw=upd)
+            await self._queue.put(UpdateEvent(type=EventType.MESSAGE_REACTION, message=ev_msg, raw=upd, is_historical=is_historical))
+        elif kind in ("updateChatParticipant", "updateChannelParticipant") and emit:
+            if kind == "updateChannelParticipant":
+                cid = -(_CHANNEL_OFFSET + int(upd.get("channel_id") or 0))
+            else:
+                cid = -int(upd.get("chat_id") or 0)
+            uid = int(upd.get("user_id") or 0)
+            ev_msg = MessageEvent(id=0, chat=ChatRef(id=cid), sender=UserRef(id=uid) if uid else None, raw=upd)
+            await self._queue.put(UpdateEvent(type=EventType.CHAT_MEMBER, message=ev_msg, raw=upd, is_historical=is_historical))
         elif emit:
             await self._queue.put(UpdateEvent(type=EventType.RAW, raw=upd, is_historical=is_historical))
 
@@ -912,6 +1042,9 @@ class NativeMTProtoAdapter:
         media_ref = self._media_ref(media) if media else None
         if media_ref is not None:
             self._remember_media(chat_id, int(msg["id"]), media)
+        thread_id = reply_to.get("reply_to_top_id")
+        if thread_id is None and reply_to.get("forum_topic"):
+            thread_id = reply_to.get("reply_to_msg_id")
         return MessageEvent(
             id=int(msg["id"]),
             chat=ChatRef(id=chat_id, type=ctype, title=title),
@@ -920,6 +1053,7 @@ class NativeMTProtoAdapter:
             media=media_ref,
             reply_to_id=reply_to.get("reply_to_msg_id"),
             reply_to_sender_id=reply_to_sender_id,
+            message_thread_id=int(thread_id) if thread_id is not None else None,
             is_outgoing=out or (self.self_id != 0 and chat_id == self.self_id and sender_id == self.self_id),
             date=datetime.fromtimestamp(int(msg.get("date") or time.time()), tz=UTC),
             raw=msg,
@@ -1082,8 +1216,12 @@ class NativeMTProtoAdapter:
 
     # ---------------------------------------------------------------- results
     def _text_and_entities(self, text: str, parse_mode: str | None) -> tuple[str, list[dict[str, Any]] | None]:
-        if parse_mode and parse_mode.lower() == "html":
+        pm = parse_mode.lower() if parse_mode else ""
+        if pm == "html":
             plain, ents = parse_html(text)
+            return plain, ents or None
+        if pm in ("markdown", "markdownv2", "md"):
+            plain, ents = parse_markdown(text)
             return plain, ents or None
         return text, None
 
@@ -1135,6 +1273,126 @@ class NativeMTProtoAdapter:
         return self.self_id
 
     # --------------------------------------------------------------- messages
+    @staticmethod
+    def _to_tl_style(btn: dict[str, Any]) -> dict[str, Any] | None:
+        style_val = btn.get("style")
+        icon_id = btn.get("icon_custom_emoji_id")
+        if not style_val and not icon_id:
+            return None
+        st: dict[str, Any] = {"_": "keyboardButtonStyle"}
+        if style_val == "primary":
+            st["bg_primary"] = True
+        elif style_val == "danger":
+            st["bg_danger"] = True
+        elif style_val == "success":
+            st["bg_success"] = True
+        if icon_id is not None:
+            st["icon"] = int(icon_id)
+        return st
+
+    @classmethod
+    def _to_tl_reply_markup(cls, reply_markup: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(reply_markup, dict) or not reply_markup:
+            return None
+        if reply_markup.get("remove_keyboard"):
+            return {"_": "replyKeyboardHide", "selective": bool(reply_markup.get("selective"))}
+        if reply_markup.get("force_reply"):
+            out: dict[str, Any] = {
+                "_": "replyKeyboardForceReply",
+                "single_use": bool(reply_markup.get("one_time_keyboard")),
+                "selective": bool(reply_markup.get("selective")),
+            }
+            if reply_markup.get("input_field_placeholder"):
+                out["placeholder"] = str(reply_markup["input_field_placeholder"])
+            return out
+        if "inline_keyboard" in reply_markup:
+            rows: list[dict[str, Any]] = []
+            for row in reply_markup.get("inline_keyboard") or []:
+                tl_btns: list[dict[str, Any]] = []
+                for btn in row:
+                    if not isinstance(btn, dict):
+                        continue
+                    text = str(btn.get("text", ""))
+                    if btn.get("disabled"):
+                        btype: dict[str, Any] = {"_": "inlineButtonTypeDisabled"}
+                    elif btn.get("url"):
+                        btype = {"_": "inlineButtonTypeUrl", "url": str(btn["url"])}
+                    elif isinstance(btn.get("web_app"), dict) and btn["web_app"].get("url"):
+                        btype = {"_": "inlineButtonTypeWebView", "url": str(btn["web_app"]["url"])}
+                    elif "callback_data" in btn and btn["callback_data"] is not None:
+                        cb = btn["callback_data"]
+                        btype = {
+                            "_": "inlineButtonTypeCallback",
+                            "data": cb if isinstance(cb, bytes) else str(cb).encode("utf-8"),
+                        }
+                    elif "switch_inline_query_current_chat" in btn and btn["switch_inline_query_current_chat"] is not None:
+                        btype = {
+                            "_": "inlineButtonTypeSwitchInline",
+                            "same_peer": True,
+                            "query": str(btn["switch_inline_query_current_chat"]),
+                        }
+                    elif "switch_inline_query" in btn and btn["switch_inline_query"] is not None:
+                        btype = {
+                            "_": "inlineButtonTypeSwitchInline",
+                            "same_peer": False,
+                            "query": str(btn["switch_inline_query"]),
+                        }
+                    elif isinstance(btn.get("copy_text"), dict):
+                        btype = {"_": "inlineButtonTypeCopy", "copy_text": str(btn["copy_text"].get("text", ""))}
+                    elif btn.get("callback_game") is not None:
+                        btype = {"_": "inlineButtonTypeGame"}
+                    elif btn.get("pay"):
+                        btype = {"_": "inlineButtonTypeBuy"}
+                    else:
+                        btype = {"_": "inlineButtonTypeCallback", "data": b""}
+                    tl_btn: dict[str, Any] = {"_": "keyboardInlineButton", "text": text, "type": btype}
+                    st = cls._to_tl_style(btn)
+                    if st is not None:
+                        tl_btn["style"] = st
+                    tl_btns.append(tl_btn)
+                rows.append({"_": "keyboardInlineButtonRow", "buttons": tl_btns})
+            return {"_": "replyInlineMarkup", "rows": rows}
+        if "keyboard" in reply_markup:
+            kb_rows: list[dict[str, Any]] = []
+            for row in reply_markup.get("keyboard") or []:
+                tl_btns = []
+                for btn in row:
+                    if isinstance(btn, str):
+                        tl_btns.append({"_": "keyboardButton", "text": btn, "type": {"_": "buttonTypeDefault"}})
+                        continue
+                    if not isinstance(btn, dict):
+                        continue
+                    text = str(btn.get("text", ""))
+                    if btn.get("request_contact"):
+                        btype = {"_": "buttonTypeRequestPhone"}
+                    elif btn.get("request_location"):
+                        btype = {"_": "buttonTypeRequestGeoLocation"}
+                    elif btn.get("request_poll") is not None:
+                        rp = btn["request_poll"]
+                        btype = {"_": "buttonTypeRequestPoll", "quiz": rp.get("type") == "quiz" if isinstance(rp, dict) else None}
+                    elif isinstance(btn.get("web_app"), dict) and btn["web_app"].get("url"):
+                        btype = {"_": "buttonTypeSimpleWebView", "url": str(btn["web_app"]["url"])}
+                    else:
+                        btype = {"_": "buttonTypeDefault"}
+                    tl_btn = {"_": "keyboardButton", "text": text, "type": btype}
+                    st = cls._to_tl_style(btn)
+                    if st is not None:
+                        tl_btn["style"] = st
+                    tl_btns.append(tl_btn)
+                kb_rows.append({"_": "keyboardButtonRow", "buttons": tl_btns})
+            out_kb: dict[str, Any] = {
+                "_": "replyKeyboardMarkup",
+                "rows": kb_rows,
+                "resize": bool(reply_markup.get("resize_keyboard")),
+                "single_use": bool(reply_markup.get("one_time_keyboard")),
+                "selective": bool(reply_markup.get("selective")),
+                "persistent": bool(reply_markup.get("is_persistent")),
+            }
+            if reply_markup.get("input_field_placeholder"):
+                out_kb["placeholder"] = str(reply_markup["input_field_placeholder"])
+            return out_kb
+        return None
+
     async def send_message(
         self,
         chat_id: int | str,
@@ -1151,6 +1409,7 @@ class NativeMTProtoAdapter:
         plain, ents = self._text_and_entities(text, parse_mode)
         rid = random_long()
         no_webpage = bool(disable_preview or kwargs.get("disable_web_page_preview"))
+        tl_markup = self._to_tl_reply_markup(reply_markup)
         res = await self.call(
             "messages.sendMessage",
             peer=peer,
@@ -1160,6 +1419,7 @@ class NativeMTProtoAdapter:
             entities=ents,
             no_webpage=no_webpage or None,
             silent=bool(silent) or None,
+            reply_markup=tl_markup,
         )
         await self._absorb(res)
         mid = self._sent_message_id(res, rid) or 0
@@ -1179,6 +1439,7 @@ class NativeMTProtoAdapter:
         peer = await self._input_peer(chat_id)
         plain, ents = self._text_and_entities(text, parse_mode)
         no_webpage = bool(disable_preview or kwargs.get("disable_web_page_preview"))
+        tl_markup = self._to_tl_reply_markup(reply_markup)
         res = await self.call(
             "messages.editMessage",
             peer=peer,
@@ -1186,6 +1447,7 @@ class NativeMTProtoAdapter:
             message=plain,
             entities=ents,
             no_webpage=no_webpage or None,
+            reply_markup=tl_markup,
         )
         await self._absorb(res)
         return self._local_event(chat_id, peer, int(message_id), plain, None)
@@ -1393,20 +1655,26 @@ class NativeMTProtoAdapter:
         reply_to: int | None = None,
         parse_mode: str | None = "html",
         progress: Any = None,
-        supports_streaming: bool = True,
-        duration: float = 0.0,
-        width: int = 0,
-        height: int = 0,
+        media_type: str | None = None,
+        thumbnail: str | Path | bytes | None = None,
+        supports_streaming: bool | None = True,
+        duration: float | int | None = 0.0,
+        width: int | None = 0,
+        height: int | None = 0,
+        title: str | None = None,
+        performer: str | None = None,
+        **kwargs: Any,
     ) -> MessageEvent:
+        del media_type, thumbnail, title, performer, kwargs
         peer = await self._input_peer(chat_id)
         input_file, name, mime = await self._upload(media, progress)
         plain, ents = self._text_and_entities(caption or "", parse_mode)
         rid = random_long()
         media_kw = dict(
-            supports_streaming=supports_streaming,
-            duration=duration,
-            width=width,
-            height=height,
+            supports_streaming=True if supports_streaming is None else bool(supports_streaming),
+            duration=float(duration or 0.0),
+            width=int(width or 0),
+            height=int(height or 0),
         )
         try:
             res = await self.call(
@@ -1663,7 +1931,10 @@ class NativeMTProtoAdapter:
         *,
         destination: str | Path | None = None,
         progress: Any = None,
+        thumbnail: bool = False,
+        **kwargs: Any,
     ) -> Path | bytes:
+        del thumbnail, kwargs
         media = self._media.get((message.chat.id, message.id))
         if media is None and isinstance(message.raw, dict):
             media = message.raw.get("media")
@@ -1673,27 +1944,81 @@ class NativeMTProtoAdapter:
             raise AdapterError("Message has no downloadable media.")
         loc, dc_id, total = self._file_location(media)
         sender = await self._file_sender(dc_id)
+        cdn_state: dict[str, Any] = {}
+
+        async def _get_part(offset: int, limit: int) -> bytes:
+            nonlocal sender
+            while True:
+                if cdn_state:
+                    cdn_payload = self.schema.serialize(
+                        "upload.getCdnFile",
+                        {"file_token": cdn_state["token"], "offset": offset, "limit": limit},
+                    )
+                    raw_cdn = await self.invoke_raw(cdn_payload, _sender=cdn_state["sender"])
+                    cdn_res = self.schema.deserialize(raw_cdn, "upload.CdnFile")
+                    if cdn_res.get("_") == "upload.cdnFileReuploadNeeded":
+                        await self.call(
+                            "upload.reuploadCdnFile",
+                            file_token=cdn_state["token"],
+                            request_token=cdn_res["request_token"],
+                        )
+                        continue
+                    ct: bytes = cdn_res["bytes"]
+                    if not ct:
+                        return b""
+                    iv_int = int.from_bytes(cdn_state["iv"], "big") + (offset // 16)
+                    ctr_iv = iv_int.to_bytes(16, "big")
+                    from shirdal.mtproto.crypto import _shircrypt
+                    if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
+                        return _shircrypt.ctr256_crypt(ct, cdn_state["key"], ctr_iv)
+                    try:
+                        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                        dec = Cipher(algorithms.AES(cdn_state["key"]), modes.CTR(ctr_iv)).decryptor()
+                        return dec.update(ct) + dec.finalize()
+                    except ImportError as exc:
+                        raise AdapterError("CDN decryption requires shircrypt or cryptography.") from exc
+
+                payload = self.schema.serialize(
+                    "upload.getFile", {"location": loc, "offset": offset, "limit": limit}
+                )
+                try:
+                    raw = await self.invoke_raw(payload, _sender=sender)
+                except FloodWaitError as exc:
+                    await asyncio.sleep(exc.seconds + 1.0)
+                    continue
+                except RPCError as exc:
+                    m = _MIGRATE_RE.search(exc.message)
+                    if m and m.group(1) == "FILE":
+                        sender = await self._file_sender(int(m.group(2)))
+                        continue
+                    raise
+                res = self.schema.deserialize(raw, "upload.File")
+                if res.get("_") == "upload.fileCdnRedirect":
+                    cdn_state["sender"] = await self._file_sender(int(res["dc_id"]))
+                    cdn_state["token"] = res["file_token"]
+                    cdn_state["key"] = res["encryption_key"]
+                    cdn_state["iv"] = res["encryption_iv"]
+                    continue
+                return res["bytes"]
+
+        if destination is not None:
+            dest_path = Path(destination)
+            if dest_path.is_dir():
+                ref = self._media_ref(media)
+                dest_path = dest_path / ((ref.file_name if ref and ref.file_name else None) or f"{message.chat.id}_{message.id}")
+            return await self.files.download_file(
+                dest_path,
+                _get_part,
+                total_size=total or None,
+                progress=progress,
+            )
+
         out = bytearray()
         offset = 0
         while True:
-            payload = self.schema.serialize(
-                "upload.getFile", {"location": loc, "offset": offset, "limit": _DOWNLOAD_CHUNK}
-            )
-            try:
-                raw = await self.invoke_raw(payload, _sender=sender)
-            except FloodWaitError as exc:
-                await asyncio.sleep(exc.seconds + 1.0)
-                continue
-            except RPCError as exc:
-                m = _MIGRATE_RE.search(exc.message)
-                if m and m.group(1) == "FILE":
-                    sender = await self._file_sender(int(m.group(2)))
-                    continue
-                raise
-            res = self.schema.deserialize(raw, "upload.File")
-            if res.get("_") != "upload.file":
-                raise AdapterError("CDN downloads are not supported by NativeMTProtoAdapter yet.")
-            chunk: bytes = res["bytes"]
+            chunk = await _get_part(offset, _DOWNLOAD_CHUNK)
+            if not chunk:
+                break
             out += chunk
             offset += len(chunk)
             if progress is not None:
@@ -1702,14 +2027,6 @@ class NativeMTProtoAdapter:
                     await r
             if len(chunk) < _DOWNLOAD_CHUNK:
                 break
-        if destination is not None:
-            p = Path(destination)
-            if p.is_dir():
-                ref = self._media_ref(media)
-                p = p / ((ref.file_name if ref and ref.file_name else None) or f"{message.chat.id}_{message.id}")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(bytes(out))
-            return p
         return bytes(out)
 
     # ----------------------------------------------------------- moderation
@@ -1904,20 +2221,20 @@ class NativeMTProtoAdapter:
 
     async def answer_callback(
         self,
-        callback_query_id: str,
-        *,
+        callback_query_id: str | int,
         text: str | None = None,
+        *,
         show_alert: bool = False,
         url: str | None = None,
         cache_time: int | None = None,
     ) -> bool:
         """Unified alias for :meth:`answer_callback_query`."""
         return await self.answer_callback_query(
-            callback_query_id,
-            text=text,
-            show_alert=show_alert,
+            int(callback_query_id),
+            message=text,
+            alert=show_alert,
             url=url,
-            cache_time=cache_time,
+            cache_time=0 if cache_time is None else int(cache_time),
         )
 
     async def answer_inline_query(

@@ -57,7 +57,9 @@ class Dispatcher:
         self._routes: list[_Route] = []
         self._routes_by_type: dict[EventType, list[_Route]] = {}
         self._middlewares: list[Middleware] = []
+        self._middleware_plugins: dict[int, str] = {}
         self._error_handlers: list[ErrorHandler] = []
+        self._error_handler_plugins: dict[int, str] = {}
         self._task_pool = task_pool if task_pool is not None else set()
         self.storage: FSMStorage = storage if storage is not None else MemoryStorage()
         self.fsm_strategy = fsm_strategy
@@ -67,6 +69,7 @@ class Dispatcher:
         self._chat_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
         self.stop_on_match = stop_on_match
         self._waiters: dict[WaiterKey, list[tuple[Filter | None, asyncio.Future[Context]]]] = {}
+        self._bot: Any = None
 
     def _get_chat_lock(self, chat_id: int) -> asyncio.Lock | None:
         if not self._per_chat_lock or chat_id == 0:
@@ -91,10 +94,23 @@ class Dispatcher:
         try:
             yield
         finally:
+            cancelled: asyncio.CancelledError | None = None
             if sem is not None:
-                await sem.acquire()
+                while True:
+                    try:
+                        await sem.acquire()
+                        break
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
             if chat_lock is not None:
-                await chat_lock.acquire()
+                while True:
+                    try:
+                        await chat_lock.acquire()
+                        break
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+            if cancelled is not None:
+                raise cancelled
 
     def register_waiter(
         self,
@@ -121,14 +137,18 @@ class Dispatcher:
         else:
             self._waiters.pop(key, None)
 
-    def add_middleware(self, middleware: Middleware) -> Middleware:
+    def add_middleware(self, middleware: Middleware, *, plugin_name: str | None = None) -> Middleware:
         self._middlewares.append(middleware)
+        if plugin_name is not None:
+            self._middleware_plugins[id(middleware)] = plugin_name
         for route in self._routes:
             route.chain = self._build_chain(route.handler)
         return middleware
 
-    def register_error_handler(self, handler: ErrorHandler) -> ErrorHandler:
+    def register_error_handler(self, handler: ErrorHandler, *, plugin_name: str | None = None) -> ErrorHandler:
         self._error_handlers.append(handler)
+        if plugin_name is not None:
+            self._error_handler_plugins[id(handler)] = plugin_name
         return handler
 
     def register(
@@ -159,6 +179,18 @@ class Dispatcher:
                 self._routes_by_type[ev_type] = filtered
             else:
                 self._routes_by_type.pop(ev_type, None)
+        removed_mw = [mw for mw in self._middlewares if self._middleware_plugins.get(id(mw)) == plugin_name]
+        if removed_mw:
+            self._middlewares = [mw for mw in self._middlewares if self._middleware_plugins.get(id(mw)) != plugin_name]
+            for mw in removed_mw:
+                self._middleware_plugins.pop(id(mw), None)
+            for route in self._routes:
+                route.chain = self._build_chain(route.handler)
+        removed_eh = [eh for eh in self._error_handlers if self._error_handler_plugins.get(id(eh)) == plugin_name]
+        if removed_eh:
+            self._error_handlers = [eh for eh in self._error_handlers if self._error_handler_plugins.get(id(eh)) != plugin_name]
+            for eh in removed_eh:
+                self._error_handler_plugins.pop(id(eh), None)
         return before - len(self._routes)
 
     def _wrap_middlewares(self, leaf: NextHandler) -> NextHandler:
@@ -231,6 +263,7 @@ class Dispatcher:
             storage=self.storage,
             fsm_strategy=self.fsm_strategy,
             dispatcher=self,
+            bot=self._bot,
         )
         middleware_passed = False
         resolved = False
@@ -284,6 +317,7 @@ class Dispatcher:
                     storage=self.storage,
                     fsm_strategy=self.fsm_strategy,
                     dispatcher=self,
+                    bot=self._bot,
                 )
             else:
                 ctx.command = None

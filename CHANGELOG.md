@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.1.8] - 2026-12-07
+
+### Fixed
+- **Core, Context & Router:** Added `message_thread_id` to `MessageEvent` for `FSMStrategy.USER_IN_TOPIC`, unified `send_media`/`download_media` signatures across all adapters, preserved `dispatcher`/`fsm_strategy`/`bot` in derived `Context` instances, resolved `Depends(...)` before wrapping router middlewares, hardened `Dispatcher.suspend_execution_locks()` against `CancelledError`, and cancelled pending `ask()` tasks cleanly in `Shirdal.stop()`.
+- **Native MTProto & FakeTLS:** Removed invalid `seq_no=0` in `MTProtoSender._ping_loop()`, prevented double `wrap_first` in `invoke_many()`/`_resend_all()`, supported full-flight HMAC verification in `FakeTLSTransport`, converted Bot API `reply_markup` to Layer 234 TL objects, routed callback/inline/payment/reaction/join-request/member updates in `_handle_update()`, added disk-streaming & CDN decryption in `download_media()`, and added `markdown` + `<pre><code class="language-...">` parsing.
+- **Bot API 10.x Alignment:** Aligned `send_widget`, `send_shared_widget`, `edit_message_widget_data`, `edit_shared_widget_data`, `answer_widget_query`, `answer_guest_query`, `answer_chat_join_request_query`, `send_chat_join_request_web_app`, and `ephemeral_message` methods with official Bot API 10.0–10.5 specs, fixed `download_media(thumbnail=True)`, added `reply_markup` to `send_media()`, normalized new update types, and ensured fatal `401`/`409` polling errors terminate `listen()`.
+- **Adapters, AI, Workflow, Storage, Plugins & Studio:** Added callback/inline support and `parse_mode` forwarding to `TelethonAdapter`/`HydrogramAdapter`, released `AntiFloodAdapter` semaphore during `FloodWait` sleeps, supported Python 3.11+ `UnionType` and OpenAI `assistant(tool_calls)` memory in `ai.py`, implemented `RedisWorkflowStore.list_due_timers()` and non-blocking `SQLiteWorkflowStore`, bounded L1 caches in SQLite/MySQL storage, added plugin syntax pre-checks & middleware cleanup, and completed `_StudioCaptureAdapter` + `--token` in `ShirdalStudio`.
+- **Packaging & Docs:** Validated `api.tl.marshal` cache by SHA-256 + size, removed obsolete `tl_types.py`, kept `aiohttp` in `fast-http`/`all` extras, and fixed `docs/llms.txt`.
+
 ## [1.1.4] - 2026-11-30
 
 ### Added
