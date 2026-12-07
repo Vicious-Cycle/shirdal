@@ -1,0 +1,23 @@
+# shirdal v1.2.0
+
+> Fast, transport-agnostic, context-first Python framework for Telegram Bot API 10.5 and native MTProto 2.0.
+
+Shirdal lets you write Telegram handlers once and run them on `BotAPIAdapter`, `NativeMTProtoAdapter`, or both simultaneously via `HybridAdapter` (auto-routing >50 MiB uploads through MTProto), accelerated by `shircrypt` (Rust crypto).
+
+## AI Context & Documentation
+- [Full AI Context & API Stubs](https://vicious-cycle.github.io/shirdal/llms-full.txt): Single-file complete reference with rules, CI-verified recipes, and all 113 public exports.
+- [Core Rules & Differences](https://vicious-cycle.github.io/shirdal/rules.md): Key differences from aiogram and Telethon, filter precedence, and anti-hallucination rules.
+- [Verified Runnable Recipes](https://vicious-cycle.github.io/shirdal/recipes.md): End-to-end async examples tested in CI with `MockAdapter`.
+- [API Reference](https://vicious-cycle.github.io/shirdal/api-reference.md): Full auto-generated signatures for all 113 exports in `shirdal.__all__`.
+
+## Key Facts
+- Install: `pip install shirdal` (Python >=3.11)
+- Single top-level import: `from shirdal import Shirdal, Router, Context, F, ...`
+- Handler signature: `async def handler(ctx: Context) -> None`
+- Reply helper: `await ctx.reply(...)` (never `message.answer(...)`)
+- Offline testing: `MockAdapter` + `await bot.dispatcher.dispatch(ev, adapter)`
+
+## Optional
+- [GitHub Repository](https://github.com/Vicious-Cycle/shirdal): Source code, examples, and issue tracker.
+- [PyPI Package](https://pypi.org/project/shirdal/): Official releases and wheel distributions.
+- [shircrypt Benchmarks](https://github.com/Vicious-Cycle/shircrypt): Rust MTProto 2.0 cryptography extension.

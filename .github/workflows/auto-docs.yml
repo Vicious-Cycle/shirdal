@@ -26,8 +26,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [[ -n "$(git status --porcelain docs/)" ]]; then
-            git add docs/llms-full.txt docs/llms.txt docs/index.md docs/rules.md docs/recipes.md docs/api-reference.md docs/shirdal-llms.zip
+          if [[ -n "$(git status --porcelain docs/ llms.txt)" ]]; then
+            git add llms.txt docs/llms-full.txt docs/llms.txt docs/index.md docs/rules.md docs/recipes.md docs/api-reference.md docs/shirdal-llms.zip
             git commit -m "docs(ai): auto-update llms-full.txt from source [skip ci]"
             git push
           else

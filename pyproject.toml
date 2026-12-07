@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "LGPL-3.0-or-later" }
 authors = [{ name = "Vicious-Cycle" }]
-keywords = ["telegram", "bot", "bot-api", "mtproto", "asyncio", "framework"]
+keywords = ["telegram", "bot", "bot-api", "mtproto", "userbot", "selfbot", "asyncio", "framework", "telegram-bot-api", "ai-native"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
@@ -20,6 +20,9 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Framework :: AsyncIO",
+    "Topic :: Communications :: Chat",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Typing :: Typed",
 ]
 dependencies = [
     "shircrypt>=1.1.0; sys_platform != 'android'",
@@ -27,8 +30,10 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/Vicious-Cycle/shirdal"
+Documentation = "https://vicious-cycle.github.io/shirdal/"
 Repository = "https://github.com/Vicious-Cycle/shirdal"
 Issues = "https://github.com/Vicious-Cycle/shirdal/issues"
+Changelog = "https://github.com/Vicious-Cycle/shirdal/blob/main/CHANGELOG.md"
 
 [project.scripts]
 shirdal = "shirdal.cli:main"

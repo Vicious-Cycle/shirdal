@@ -422,19 +422,32 @@ def build_llms_full() -> str:
 
 
 def build_llms_txt() -> str:
+    n_exports = len(shirdal.__all__)
+    base = "https://vicious-cycle.github.io/shirdal"
     return "\n".join([
         f"# shirdal v{shirdal.__version__}",
         "",
         "> Fast, transport-agnostic, context-first Python framework for Telegram Bot API 10.5 and native MTProto 2.0.",
         "",
-        "## AI Context Files",
-        "- [Full AI Context & API Stubs](llms-full.txt): Single-file complete reference with verified runnable recipes and all 113 public exports.",
+        "Shirdal lets you write Telegram handlers once and run them on `BotAPIAdapter`, `NativeMTProtoAdapter`, or both simultaneously via `HybridAdapter` (auto-routing >50 MiB uploads through MTProto), accelerated by `shircrypt` (Rust crypto).",
+        "",
+        "## AI Context & Documentation",
+        f"- [Full AI Context & API Stubs]({base}/llms-full.txt): Single-file complete reference with rules, CI-verified recipes, and all {n_exports} public exports.",
+        f"- [Core Rules & Differences]({base}/rules.md): Key differences from aiogram and Telethon, filter precedence, and anti-hallucination rules.",
+        f"- [Verified Runnable Recipes]({base}/recipes.md): End-to-end async examples tested in CI with `MockAdapter`.",
+        f"- [API Reference]({base}/api-reference.md): Full auto-generated signatures for all {n_exports} exports in `shirdal.__all__`.",
         "",
         "## Key Facts",
-        "- Single top-level import: `from shirdal import ...`",
+        "- Install: `pip install shirdal` (Python >=3.11)",
+        "- Single top-level import: `from shirdal import Shirdal, Router, Context, F, ...`",
         "- Handler signature: `async def handler(ctx: Context) -> None`",
-        "- Reply helper: `await ctx.reply(...)`",
-        "- Testing: `MockAdapter` + `await bot.dispatcher.dispatch(ev, adapter)`",
+        "- Reply helper: `await ctx.reply(...)` (never `message.answer(...)`)",
+        "- Offline testing: `MockAdapter` + `await bot.dispatcher.dispatch(ev, adapter)`",
+        "",
+        "## Optional",
+        "- [GitHub Repository](https://github.com/Vicious-Cycle/shirdal): Source code, examples, and issue tracker.",
+        "- [PyPI Package](https://pypi.org/project/shirdal/): Official releases and wheel distributions.",
+        "- [shircrypt Benchmarks](https://github.com/Vicious-Cycle/shircrypt): Rust MTProto 2.0 cryptography extension.",
         "",
     ])
 
@@ -516,9 +529,11 @@ def main() -> int:
 
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     llms_full_text = build_llms_full()
+    llms_txt = build_llms_txt()
     targets: dict[Path, str | bytes] = {
+        REPO_ROOT / "llms.txt": llms_txt,
         DOCS_DIR / "llms-full.txt": llms_full_text,
-        DOCS_DIR / "llms.txt": build_llms_txt(),
+        DOCS_DIR / "llms.txt": llms_txt,
         DOCS_DIR / "index.md": build_index_md(),
         DOCS_DIR / "rules.md": build_rules_md(),
         DOCS_DIR / "recipes.md": build_recipes_md(),

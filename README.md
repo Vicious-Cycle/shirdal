@@ -48,6 +48,26 @@ if __name__ == "__main__":
 - **Type-hinted:** Fully typed `Context`, filters, adapters, and `py.typed` marker for first-class IDE autocomplete and `mypy`/`pyright` support.
 - **Resilient:** Built-in `AntiFloodAdapter`, hot-reloadable plugins, `@bot.every()` scheduler, and offline testing with `MockAdapter`.
 
+## Why Shirdal? (Comparison)
+
+| Feature | Shirdal | aiogram 3 | Telethon | Pyrogram / Hydrogram |
+| :--- | :--- | :--- | :--- | :--- |
+| **Bot API 10.5** | Native (`BotAPIAdapter`) | Yes | No | No |
+| **Native MTProto 2.0 (Userbot)** | Native (`NativeMTProtoAdapter`) | No | Yes | Yes |
+| **Hybrid Bot + MTProto (>50 MiB)** | Built-in (`HybridAdapter`) | No | No | No |
+| **MTProto Crypto** | `shircrypt` (Rust, ~4.67x faster) | N/A | `cryptg` / Python | `TgCrypto` (C) |
+| **Built-in `ctx.ask()` Conversations** | One-liner (`await ctx.ask(...)`) | Third-party / FSM | `conv` | Third-party |
+| **Offline Testing** | Built-in `MockAdapter` | Manual mocking | Manual mocking | Manual mocking |
+| **AI-Native Docs (`llms.txt`)** | CI-verified `llms-full.txt` | No | No | No |
+
+## AI Coding Assistants (Cursor, Claude, Copilot)
+
+Shirdal ships CI-verified, single-file AI documentation so coding assistants generate accurate code without hallucinating aiogram or Telethon APIs:
+
+- **Compact Index:** [`llms.txt`](https://vicious-cycle.github.io/shirdal/llms.txt)
+- **Full Context & API Stubs:** [`llms-full.txt`](https://vicious-cycle.github.io/shirdal/llms-full.txt) (or [download `.zip`](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/shirdal-llms.zip))
+- **Repo Agent Rules:** [`AGENTS.md`](AGENTS.md) and [`docs/rules.md`](docs/rules.md)
+
 ## Installing
 
 **Stable version**
