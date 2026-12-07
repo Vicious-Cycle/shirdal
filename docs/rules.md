@@ -1,6 +1,6 @@
 # Core Rules & Differences
 
-> Auto-generated from `shirdal v1.1.8`.
+> Auto-generated from `shirdal v1.2.0`.
 
 ## Critical Rules (Read Before Writing Any Code)
 
