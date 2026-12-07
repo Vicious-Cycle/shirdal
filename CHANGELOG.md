@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.1.8] - 2026-12-07
+## [1.2.0] - 2026-12-07
 
 ### Fixed
 - **Core, Context & Router:** Added `message_thread_id` to `MessageEvent` for `FSMStrategy.USER_IN_TOPIC`, unified `send_media`/`download_media` signatures across all adapters, preserved `dispatcher`/`fsm_strategy`/`bot` in derived `Context` instances, resolved `Depends(...)` before wrapping router middlewares, hardened `Dispatcher.suspend_execution_locks()` against `CancelledError`, and cancelled pending `ask()` tasks cleanly in `Shirdal.stop()`.
