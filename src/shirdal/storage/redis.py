@@ -45,7 +45,7 @@ class RedisStorage:
         raw = await self._redis.get(self._fsm_key(key))
         if not raw:
             return {"state": None, "data": {}}
-        return json.loads(raw)
+        return dict(json.loads(raw))
 
     async def _save_fsm(self, key: FSMKey, payload: dict[str, Any]) -> None:
         await self._redis.set(

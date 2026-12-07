@@ -10,7 +10,7 @@ from typing import Any
 try:
     import shircrypt as _shircrypt
 except ImportError:
-    _shircrypt = None
+    _shircrypt: Any = None
 
 from shirdal.engine.fsm import FSMKey, FSMStorage
 
@@ -103,7 +103,7 @@ class EncryptedStorage:
         blob = payload.get("__enc__")
         if blob is None:
             return {}
-        return json.loads(self.box.decrypt(blob).decode("utf-8"))
+        return dict(json.loads(self.box.decrypt(blob).decode("utf-8")))
 
     async def update_data(self, key: FSMKey, **kwargs: Any) -> dict[str, Any]:
         current = await self.get_data(key)

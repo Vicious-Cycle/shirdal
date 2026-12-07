@@ -93,11 +93,16 @@ class TestPhase30NativeMTProtoAdapter(unittest.IsolatedAsyncioTestCase):
                         res.write_string("FLOOD_WAIT_12")
                         resp_body = res.to_bytes()
                     else:
-                        # Any further RPC (like send_message from Shirdal handler): return OK
+                        # Any further RPC (like send_message from Shirdal handler): return valid updateShortSentMessage
+                        from shirdal.mtproto.tl_runtime import get_schema
+                        sent_tl = get_schema().serialize(
+                            "updateShortSentMessage",
+                            {"id": 11, "pts": 1, "pts_count": 1, "date": 1700000000},
+                        )
                         res = TLWriter()
                         res.write_uint(RPC_RESULT_ID)
                         res.write_long(req_msg_id)
-                        res.write_raw(b"SENT")
+                        res.write_raw(sent_tl)
                         resp_body = res.to_bytes()
 
                     srv_inner = TLWriter()
@@ -130,7 +135,8 @@ class TestPhase30NativeMTProtoAdapter(unittest.IsolatedAsyncioTestCase):
             return None
 
         adapter._initial_sync = _no_sync
-        bot = Shirdal(adapter, use_uvloop=False, anti_flood=False)
+        bot = Shirdal(adapter, use_uvloop=False, anti_flood=False, startup_banner=False)
+        adapter.peers.put("user", 777, 12345)
         replies: list[str] = []
 
         @bot.on(incoming & command("hello", prefix="/"))
@@ -146,6 +152,8 @@ class TestPhase30NativeMTProtoAdapter(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(FloodWaitError) as fw:
                 await adapter.invoke_raw(b"\x05\x06\x07\x08")
             self.assertEqual(fw.exception.seconds, 12.0)
+            adapter._sender.rate_limiter._blocked_until = 0.0
+            adapter._sender.rate_limiter.current_interval = 0.0
 
             # Dispatch incoming update through Shirdal engine -> triggers send_message over encrypted TCP!
             serve_task = asyncio.create_task(bot.serve())
@@ -160,7 +168,10 @@ class TestPhase30NativeMTProtoAdapter(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
             )
-            await asyncio.sleep(0.08)
+            for _ in range(50):
+                if replies:
+                    break
+                await asyncio.sleep(0.02)
             await bot.stop()
             await serve_task
             self.assertEqual(replies, ["world!"])

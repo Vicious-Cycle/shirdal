@@ -14,7 +14,7 @@ from pathlib import Path
 
 from shirdal._fs import secure_file
 from shirdal.mtproto.crypto import AuthKey, MTProtoCryptoError
-from shirdal.mtproto.errors import MTProtoRPCError, parse_rpc_error
+from shirdal.mtproto.errors import MTProtoRPCError as MTProtoRPCError, parse_rpc_error
 from shirdal.mtproto.tl_codec import GZIP_PACKED_ID, TLReader, TLWriter, unpack_gzip
 
 MSG_CONTAINER_ID = 0x73F1F8DC
@@ -39,7 +39,7 @@ def _derive_session_keys(secret: str | bytes) -> tuple[bytes, bytes]:
 
 
 def _seal_auth_key(auth_key: bytes, secret: str | bytes) -> bytes:
-    from shirdal.mtproto.crypto import _shircrypt
+    from shirdal.mtproto.crypto import _shircrypt  # type: ignore[attr-defined]
     enc_key, mac_key = _derive_session_keys(secret)
     nonce = os.urandom(16)
     if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
@@ -71,7 +71,7 @@ def _open_auth_key(blob: bytes, secret: str | bytes | None) -> bytes:
     expected = hmac.new(mac_key, _SESSION_MAGIC + nonce + ct, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected):
         raise MTProtoCryptoError("Session auth_key HMAC verification failed (wrong secret or tampered).")
-    from shirdal.mtproto.crypto import _shircrypt
+    from shirdal.mtproto.crypto import _shircrypt  # type: ignore[attr-defined]
     if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
         return _shircrypt.ctr256_crypt(ct, enc_key, nonce)
     try:

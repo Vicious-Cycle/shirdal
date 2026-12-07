@@ -1670,7 +1670,7 @@ class NativeMTProtoAdapter:
         input_file, name, mime = await self._upload(media, progress)
         plain, ents = self._text_and_entities(caption or "", parse_mode)
         rid = random_long()
-        media_kw = dict(
+        media_kw: dict[str, Any] = dict(
             supports_streaming=True if supports_streaming is None else bool(supports_streaming),
             duration=float(duration or 0.0),
             width=int(width or 0),
@@ -1726,7 +1726,7 @@ class NativeMTProtoAdapter:
         )
         plain, ents = self._text_and_entities(caption or "", parse_mode)
         rid = random_long()
-        media_kw = dict(
+        media_kw: dict[str, Any] = dict(
             supports_streaming=supports_streaming,
             duration=duration,
             width=width,
@@ -1968,9 +1968,9 @@ class NativeMTProtoAdapter:
                         return b""
                     iv_int = int.from_bytes(cdn_state["iv"], "big") + (offset // 16)
                     ctr_iv = iv_int.to_bytes(16, "big")
-                    from shirdal.mtproto.crypto import _shircrypt
+                    from shirdal.mtproto.crypto import _shircrypt  # type: ignore[attr-defined]
                     if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
-                        return _shircrypt.ctr256_crypt(ct, cdn_state["key"], ctr_iv)
+                        return bytes(_shircrypt.ctr256_crypt(ct, cdn_state["key"], ctr_iv))
                     try:
                         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
                         dec = Cipher(algorithms.AES(cdn_state["key"]), modes.CTR(ctr_iv)).decryptor()
@@ -1999,7 +1999,7 @@ class NativeMTProtoAdapter:
                     cdn_state["key"] = res["encryption_key"]
                     cdn_state["iv"] = res["encryption_iv"]
                     continue
-                return res["bytes"]
+                return bytes(res["bytes"])
 
         if destination is not None:
             dest_path = Path(destination)
