@@ -24,6 +24,7 @@ _LOG = logging.getLogger("shirdal")
 
 
 class Shirdal:
+    _gc_frozen_once: ClassVar[bool] = False
     """Main entry point for a shirdal Telegram bot or MTProto client."""
 
     def __init__(

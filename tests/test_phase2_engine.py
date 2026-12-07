@@ -33,7 +33,10 @@ class TestPhase2Engine(unittest.IsolatedAsyncioTestCase):
         # Should NOT match: incoming message
         await adapter.push_incoming(".echo ignored", chat_id=99, is_outgoing=False)
 
-        await asyncio.sleep(0.08)
+        for _ in range(50):
+            if adapter.deleted_ids:
+                break
+            await asyncio.sleep(0.02)
         await bot.stop()
         await serve_task
 

@@ -14,7 +14,7 @@ from shirdal.engine.fsm import FSMKey
 from shirdal.storage.base import CachedChat
 
 
-class _BoundedDict(OrderedDict):
+class _BoundedDict(OrderedDict[Any, Any]):
     def __init__(self, max_size: int = 10_000) -> None:
         super().__init__()
         self._max_size = max(1, int(max_size))
