@@ -8,13 +8,13 @@ version = "1.2.0"
 description = "A fast, transport-agnostic, context-first Python framework for Telegram Bot API 10.5 and native MTProto 2.0."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "LGPL-3.0-or-later" }
+license = { text = "MIT" }
 authors = [{ name = "Vicious-Cycle" }]
 keywords = ["telegram", "bot", "bot-api", "mtproto", "userbot", "selfbot", "asyncio", "framework", "telegram-bot-api", "ai-native"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: GNU Lesser General Public License v3 or later (LGPLv3+)",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

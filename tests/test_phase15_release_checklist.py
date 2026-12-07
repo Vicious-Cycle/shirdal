@@ -16,6 +16,6 @@ class TestPhase15ReleaseChecklist(unittest.TestCase):
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn("[tool.mypy]", pyproject)
         self.assertIn("[tool.ruff]", pyproject)
-        self.assertIn("LGPL-3.0-or-later", pyproject)
+        self.assertIn("MIT", pyproject)
         import shirdal
         self.assertIn(f'version = "{shirdal.__version__}"', pyproject)
