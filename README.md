@@ -44,7 +44,7 @@ if __name__ == "__main__":
 - **Ready:** Install `shirdal` with `pip` and start building bots or userbots right away — zero required external HTTP dependencies (`shircrypt` is included for fast MTProto 2.0).
 - **Hybrid:** Run on `BotAPIAdapter` for inline buttons and webhooks while `HybridAdapter` automatically routes files `> 50 MiB` through `NativeMTProtoAdapter`.
 - **Fast:** Boosted by [`shircrypt`](https://github.com/Vicious-Cycle/shircrypt), a memory-safe Rust crypto extension (**4.67x faster** on average than `TgCrypto`, up to **11.84x** on AES-CTR) with optional `uvloop` and `msgspec`.
-- **Modern:** Modular `Router`s, zero-dependency magic filter `F`, `StatesGroup` FSM with Redis/SQLite TTL, and one-line `await ctx.ask()` conversations.
+- **Modern:** Modular `Router`s, zero-dependency magic filter `F`, `StatesGroup` FSM with YasinQL/Redis/SQLite TTL, and one-line `await ctx.ask()` conversations.
 - **Type-hinted:** Fully typed `Context`, filters, adapters, and `py.typed` marker for first-class IDE autocomplete and `mypy`/`pyright` support.
 - **Resilient:** Built-in `AntiFloodAdapter`, hot-reloadable plugins, `@bot.every()` scheduler, and offline testing with `MockAdapter`.
 
@@ -87,6 +87,7 @@ pip install git+https://github.com/Vicious-Cycle/shirdal.git
 ```bash
 pip install "shirdal[fast]"       # uvloop + msgspec + shircrypt (4.67x faster crypto)
 pip install "shirdal[shircrypt]"  # Rust-accelerated AES-IGE / CTR / KDF
+pip install "shirdal[yasinql]"    # Lock-free sharded YasinQL FSM & chat cache
 pip install "shirdal[redis]"      # Distributed Redis FSM & chat cache
 pip install "shirdal[telethon]"   # Telethon adapter
 ```
