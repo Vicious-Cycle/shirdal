@@ -50,7 +50,7 @@ if __name__ == "__main__":
 - **آمادهٔ اجرا:** نصب سریع با `pip` بدون نیاز به کتابخانهٔ HTTP خارجی (از نسخهٔ 1.1+، `shircrypt` برای رمزنگاری سریع MTProto 2.0 به‌صورت پیش‌فرض همراه بسته نصب می‌شود).
 - **حالت ترکیبی (`HybridAdapter`):** اجرای ربات روی Bot API و ارسال خودکار فایل‌های بالای ۵۰ مگابایت از طریق MTProto.
 - **فوق‌العاده سریع:** شتاب‌یافته با اکستنشن Rust [**`shircrypt`**](https://github.com/Vicious-Cycle/shircrypt) (**۴.۶۷ برابر** سریع‌تر از `TgCrypto` و تا **۱۱.۸۴ برابر** در CTR) + پشتیبانی از `uvloop` و `msgspec`.
-- **مدرن و ماژولار:** دارای `Router` درختی، فیلتر جادویی `F`، سیستم `FSM` با پشتیبانی از Redis/SQLite (همراه با TTL) و متد تک‌خطی `await ctx.ask()`.
+- **مدرن و ماژولار:** دارای `Router` درختی، فیلتر جادویی `F`، سیستم `FSM` با پشتیبانی از YasinQL/Redis/SQLite (همراه با TTL) و متد تک‌خطی `await ctx.ask()`.
 - **پایدار در محیط واقعی:** محافظ ضدبلاک `AntiFloodAdapter`، پلاگین‌های Hot-Reload، زمان‌بند `@bot.every()` و تست آفلاین با `MockAdapter`.
 
 ## نصب
@@ -81,7 +81,6 @@ pip install git+https://github.com/Vicious-Cycle/shirdal.git
 
 ```bash
 pip install "shirdal[fast]"       # uvloop + msgspec + aiohttp
-pip install "shirdal[shircrypt]"  # شتاب‌دهنده Rust رمزنگاری
 pip install "shirdal[yasinql]"    # ذخیره‌ساز سریع YasinQL
 pip install "shirdal[redis]"      # ذخیره‌ساز Redis
 pip install "shirdal[telethon]"   # آداپتر Telethon
@@ -90,9 +89,12 @@ pip install "shirdal[all]"        # نصب همهٔ افزونه‌های اخت
 
 </div>
 
+> `shircrypt` (شتاب‌دهندهٔ Rust رمزنگاری MTProto 2.0) به‌صورت پیش‌فرض روی پلتفرم‌های غیر-Android همراه بسته نصب می‌شود.
+
 ## منابع
 
 - [**مستندات کامل آنلاین**](https://vicious-cycle.github.io/shirdal/)
+- [**راهنمای بومی MTProto 2.0**](docs/native-mtproto.md)
 - [**دانلود یک‌جای مستندات هوش مصنوعی (.zip)**](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/shirdal-llms.zip)
 - [**گزارش بنچمارک‌های shircrypt**](https://github.com/Vicious-Cycle/shircrypt)
 

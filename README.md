@@ -86,12 +86,13 @@ pip install git+https://github.com/Vicious-Cycle/shirdal.git
 
 ```bash
 pip install "shirdal[fast]"       # uvloop + msgspec + aiohttp (fast HTTP & loop)
-pip install "shirdal[shircrypt]"  # Rust-accelerated AES-IGE / CTR / KDF
 pip install "shirdal[yasinql]"    # Lock-free sharded YasinQL FSM & chat cache
 pip install "shirdal[redis]"      # Distributed Redis FSM & chat cache
 pip install "shirdal[telethon]"   # Telethon adapter
 pip install "shirdal[all]"        # All optional extras (incl. aiohttp & yasinql)
 ```
+
+> `shircrypt` (Rust-accelerated AES-IGE / CTR / KDF) is installed by default on non-Android platforms.
 
 ## Resources
 
