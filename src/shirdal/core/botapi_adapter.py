@@ -3212,6 +3212,8 @@ class WebhookServer:
         self.host = host
         self.port = int(port)
         self.path = "/" + path.lstrip("/")
+        if secret_token is not None and secret_token == "":
+            raise ValueError("secret_token must be non-empty when provided.")
         self.secret_token = secret_token
         self.max_body_bytes = max_body_bytes
         self.max_queue_size = max(1, int(max_queue_size))

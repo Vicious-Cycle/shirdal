@@ -23,8 +23,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-import pytest
-
 import shirdal
 from shirdal.client import Shirdal
 from shirdal.core.adapter import AdapterError
@@ -451,28 +449,10 @@ class TestBotAPIAndWebhookSecurity(unittest.IsolatedAsyncioTestCase):
         finally:
             await srv.stop()
 
-    @pytest.mark.xfail(
-        reason=(
-            "botapi_adapter.py checks `if self.secret_token:` and uses `headers.get(...) or ''`, "
-            "so secret_token='' currently bypasses header verification and accepts missing header."
-        ),
-        strict=False,
-    )
-    async def test_webhook_empty_secret_token_rejects_missing_header(self) -> None:
+    def test_webhook_empty_secret_token_raises_value_error(self) -> None:
         api = BotAPIAdapter("123:TESTTOKEN")
-        srv = WebhookServer(api, host="127.0.0.1", port=0, path="/webhook", secret_token="")
-        await srv.start()
-        try:
-            no_hdr = (
-                b"POST /webhook HTTP/1.1\r\n"
-                b"Host: 127.0.0.1\r\n"
-                b"Content-Length: 2\r\n"
-                b"\r\n{}"
-            )
-            status, _ = await self._send_raw_http(srv.bound_port, no_hdr)
-            self.assertEqual(status, 403)
-        finally:
-            await srv.stop()
+        with self.assertRaises(ValueError):
+            WebhookServer(api, host="127.0.0.1", port=0, path="/webhook", secret_token="")
 
     async def test_botapi_call_rejects_invalid_method_names(self) -> None:
         api = BotAPIAdapter("123:TESTTOKEN")

@@ -1,4 +1,4 @@
-# shirdal v1.2.1 — Auto-Generated AI Context
+# shirdal v1.2.2 — Auto-Generated AI Context
 
 > Auto-generated from live source (`shirdal.__all__`, 114 exports). Do not edit manually.
 

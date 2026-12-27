@@ -249,7 +249,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = list(_LAZY_EXPORTS)
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 
 def __getattr__(name: str) -> Any:

@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.2] - 2026-12-27
+
+### Security & Stability
+- **MTProto & Native Adapter:** Fixed FakeTLS `ServerHello` truncation bypass (`< 43` bytes), fixed CDN SHA-256 verification to hash per `h_limit` sub-slice under a lock without auth export/import to CDN DCs, made `_enqueue_event()` non-blocking so `_recv_loop` never deadlocks, cancelled aborted `invoke()` futures, enforced `_resend_all()` retry cap, validated `rpc_result` & `FUTURE_SALTS_ID` bounds, added `msg_container` anti-replay checks, added `FLOOD_PREMIUM_WAIT_` handling, switched `release_gateway_lease()` to atomic Lua compare-and-delete, fixed binary Redis keys in `UpdateStreamWorker`, bounded LRU caches in `RedisPeerCache`/`_chat_info`, persisted `channel_pts`, and made `download_file()` atomic via temp file + `os.replace()`.
+- **Bot API & Webhook Hardening:** Guarded `WebhookServer._worker_loop` and `_normalize_update` against malformed updates, rejected duplicate `Content-Length` and any `Transfer-Encoding` header with `400`, rejected explicit empty `secret_token=""` with `ValueError`, drained `_work_queue` on shutdown, hardened `download_media` path validation and token scrubbing, validated method names, serialized multipart `bool` as lowercase, added `voice`/`video_note`/`animation`/`sticker` to `send_media`, locked `_aiohttp_session` creation, and improved connection pool reuse safety.
+- **Core, Engine, Guard & Storage Symmetry:** Added all 29 missing exports to `if TYPE_CHECKING:` for 1:1 parity with `shirdal.__all__` (114 symbols); hardened `Shirdal.serve()`, `MultiBot.stop_account()`, `PluginManager.unload_plugin()`, and `ShirdalStudio`; added `WeakValueDictionary` `_chat_locks` and amortized sweeps in `AntiFloodAdapter`/`rate_limit`; fixed `AdaptiveStreamRenderer`, `ToolRegistry.execute`, `Dispatcher` filter error routing, `WorkflowEngine` cancellation status, `LiveViewManager` expiry cleanup, `MemoryStorage` true LRU, drift-free `Scheduler`, and cyclic `Router.attach_to()`; unified `aclose()` and `__aenter__`/`__aexit__` across all storage backends, added `MySQLStorage` double-checked pool init & wider encrypted columns, `SecretBox` `previous_secrets` rotation, `deepcopy` L1 caches, and SQLite WAL `0o600` ordering.
+
+### Docs, Packaging & Tests
+- Expanded 22 core classes in `scripts/gen_ai_docs.py` (`docs/llms-full.txt`, `docs/api-reference.md`), fixed `F: MagicFilter` and `NextHandler: TypeAlias`, doubled verified executable recipes (6 → 12), added `docs/native-mtproto.md`, added `aiohttp` and `yasinql` to `[project.optional-dependencies].all`, and added `tests/test_phase47_stability_and_parity.py`.
+
 ## [1.2.1] - 2026-12-27
 
 ### Fixed
