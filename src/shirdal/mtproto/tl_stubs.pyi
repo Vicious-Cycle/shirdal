@@ -1422,6 +1422,7 @@ class Dialog(TypedDict, total=False):
     pinned: bool
     unread_mark: bool
     view_forum_as_messages: bool
+    spam: bool
     peer: dict[str, Any] | Any
     top_message: int
     read_inbox_max_id: int
@@ -1610,6 +1611,7 @@ class PeerSettings(TypedDict, total=False):
     request_chat_broadcast: bool
     business_bot_paused: bool
     business_bot_can_reply: bool
+    spam: bool
     geo_distance: int
     request_chat_title: str
     request_chat_date: int
@@ -1734,6 +1736,7 @@ class UserFull(TypedDict, total=False):
     bot_manager_id: int
     wallet_card: dict[str, Any] | Any
     share_theme: dict[str, Any] | Any
+    bot_profile_widget: dict[str, Any] | Any
 
 class Contact(TypedDict, total=False):
     _: Literal["contact"]
@@ -2936,6 +2939,39 @@ class UpdateTranscribedAudioFile(TypedDict, total=False):
     transcription_id: int
     text: str
 
+class UpdateBotProfileWidgetQuery(TypedDict, total=False):
+    _: Literal["updateBotProfileWidgetQuery"]
+    query_id: int
+    query_type: dict[str, Any] | Any
+    user_id: int
+    data: bytes
+    wallet_card: dict[str, Any] | Any
+
+class UpdateBotProfileWidgetData(TypedDict, total=False):
+    _: Literal["updateBotProfileWidgetData"]
+    bot_id: int
+    chat_data: str
+
+class UpdateBotProfileWidget(TypedDict, total=False):
+    _: Literal["updateBotProfileWidget"]
+    bot_id: int
+    widget: dict[str, Any] | Any
+
+class UpdateReadFeed(TypedDict, total=False):
+    _: Literal["updateReadFeed"]
+    filter_id: int
+    max_position: dict[str, Any] | Any
+    unread_count: int
+    unread_muted_count: int
+
+class UpdateSimBindState(TypedDict, total=False):
+    _: Literal["updateSimBindState"]
+    state: dict[str, Any] | Any
+
+class UpdateForYouSettings(TypedDict, total=False):
+    _: Literal["updateForYouSettings"]
+    settings: dict[str, Any] | Any
+
 class UpdatesState(TypedDict, total=False):
     _: Literal["updates.state"]
     pts: int
@@ -3717,6 +3753,7 @@ class Authorization(TypedDict, total=False):
     encrypted_requests_disabled: bool
     call_requests_disabled: bool
     unconfirmed: bool
+    sim_bind_primary: bool
     hash: int
     device_model: str
     platform: str
@@ -7303,6 +7340,7 @@ class MessagesSponsoredMessages(TypedDict, total=False):
     posts_between: int
     start_delay: int
     between_delay: int
+    first_after_posts: int
     messages: list[dict[str, Any] | Any]
     chats: list[dict[str, Any] | Any]
     users: list[dict[str, Any] | Any]
@@ -9158,6 +9196,7 @@ class StarGift(TypedDict, total=False):
     limited_per_user: bool
     peer_color_available: bool
     auction: bool
+    new: bool
     id: int
     sticker: dict[str, Any] | Any
     stars: int
@@ -9918,6 +9957,11 @@ class InputMessageReadMetric(TypedDict, total=False):
     active_time_in_view_ms: int
     height_to_viewport_ratio_permille: int
     seen_range_ratio_permille: int
+    recommendation_id: int
+    recommendation_rank: int
+    recommendation_role: str
+    surface: str
+    event_time: int
 
 class BotsExportedBotToken(TypedDict, total=False):
     _: Literal["bots.exportedBotToken"]
@@ -10373,6 +10417,10 @@ class WalletTransactionPeerOnchainGift(TypedDict, total=False):
     _: Literal["walletTransactionPeerOnchainGift"]
     action: dict[str, Any] | Any
 
+class WalletTransactionPeerStaking(TypedDict, total=False):
+    _: Literal["walletTransactionPeerStaking"]
+    action: dict[str, Any] | Any
+
 class WalletTransaction(TypedDict, total=False):
     _: Literal["walletTransaction"]
     incoming: bool
@@ -10719,6 +10767,200 @@ class TranscriptionModel(TypedDict, total=False):
     languages: list[str]
     version: int
 
+class BotProfileWidget(TypedDict, total=False):
+    _: Literal["botProfileWidget"]
+    can_query: bool
+    background_query: bool
+    payload: bytes
+    public_data: str
+    public_data_hash: int
+    chat_data: str
+
+class FeedPosition(TypedDict, total=False):
+    _: Literal["feedPosition"]
+    date: int
+    peer: dict[str, Any] | Any
+    id: int
+
+class FeedFeedMessagesNotModified(TypedDict, total=False):
+    _: Literal["feed.feedMessagesNotModified"]
+    settings: dict[str, Any] | Any
+
+class FeedFeedMessages(TypedDict, total=False):
+    _: Literal["feed.feedMessages"]
+    settings: dict[str, Any] | Any
+    max_position: dict[str, Any] | Any
+    min_position: dict[str, Any] | Any
+    read_max_position: dict[str, Any] | Any
+    messages: list[dict[str, Any] | Any]
+    chats: list[dict[str, Any] | Any]
+    users: list[dict[str, Any] | Any]
+
+class FeedItemMessage(TypedDict, total=False):
+    _: Literal["feedItemMessage"]
+    message: dict[str, Any] | Any
+
+class FeedItemMessageGroup(TypedDict, total=False):
+    _: Literal["feedItemMessageGroup"]
+    messages: list[dict[str, Any] | Any]
+
+class FeedItemInterestCategories(TypedDict, total=False):
+    _: Literal["feedItemInterestCategories"]
+
+class FeedForYouFeed(TypedDict, total=False):
+    _: Literal["feed.forYouFeed"]
+    items: list[dict[str, Any] | Any]
+    chats: list[dict[str, Any] | Any]
+    users: list[dict[str, Any] | Any]
+    recommendation_id: int
+
+class FeedInterestCategory(TypedDict, total=False):
+    _: Literal["feed.interestCategory"]
+    id: int
+    title: str
+    emoji: str
+    emoji_document_id: int
+
+class FeedInterestCategoriesNotModified(TypedDict, total=False):
+    _: Literal["feed.interestCategoriesNotModified"]
+
+class FeedInterestCategories(TypedDict, total=False):
+    _: Literal["feed.interestCategories"]
+    categories: list[dict[str, Any] | Any]
+    selected: list[int]
+
+class InputFeedEvent(TypedDict, total=False):
+    _: Literal["inputFeedEvent"]
+    peer: dict[str, Any] | Any
+    msg_id: int
+    action: str
+    surface: str
+    recommendation_id: int
+    recommendation_rank: int
+    recommendation_role: str
+    kind: str
+    duration_ms: int
+    event_time: int
+    random_id: int
+
+class VoipModel(TypedDict, total=False):
+    _: Literal["voipModel"]
+    document: dict[str, Any] | Any
+    version: int
+
+class WalletStakingInfo(TypedDict, total=False):
+    _: Literal["walletStakingInfo"]
+    halted: bool
+    deposits_closed: bool
+    apr: float
+    staked: int
+    available: int
+    pending_ton: int
+    round_closes_at: int
+
+class WalletStakingPrepared(TypedDict, total=False):
+    _: Literal["walletStakingPrepared"]
+    destination: str
+    value: int
+    body: bytes
+
+class WalletStakingActionDeposit(TypedDict, total=False):
+    _: Literal["walletStakingActionDeposit"]
+
+class WalletStakingActionWithdraw(TypedDict, total=False):
+    _: Literal["walletStakingActionWithdraw"]
+
+class WalletStakingActionWithdrawPending(TypedDict, total=False):
+    _: Literal["walletStakingActionWithdrawPending"]
+
+class InputSimInfo(TypedDict, total=False):
+    _: Literal["inputSimInfo"]
+    ambiguous: bool
+    subscription_id: int
+    carrier: str
+    ios_token: str
+
+class InputSimBindDiagnosticSubscription(TypedDict, total=False):
+    _: Literal["inputSimBindDiagnosticSubscription"]
+    subscription_id: int
+    slot_index: int
+    sim_state: int
+    home_mcc_mnc: str
+
+class InputSimBindDiagnosticEvent(TypedDict, total=False):
+    _: Literal["inputSimBindDiagnosticEvent"]
+    sim_present: bool
+    sim_changed: bool
+    event_id: str
+    correlation_id: str
+    trigger: str
+    network: str
+    client_date: int
+    subscriptions: list[dict[str, Any] | Any]
+    active_subscription_count: int
+    background_seconds: int
+    check_duration_ms: int
+    reason: str
+    ui_event: str
+    local_bound_subscription_id: int
+    code_entry: str
+    retriever_result: str
+    retriever_error: str
+    cached_state_age_seconds: int
+    last_server_outcome: str
+    sim: dict[str, Any] | Any
+
+class AccountSimBindState(TypedDict, total=False):
+    _: Literal["account.simBindState"]
+    bound: bool
+    primary: bool
+    weak: bool
+    required: bool
+    restricted: bool
+    until_date: int
+
+class AccountSimBindChallenge(TypedDict, total=False):
+    _: Literal["account.simBindChallenge"]
+    token: str
+    expires: int
+    numbers: list[str]
+
+class FeedSourcesSettings(TypedDict, total=False):
+    _: Literal["feedSourcesSettings"]
+    exclude_archive: bool
+    filter_ids: list[int]
+
+class FeedSettings(TypedDict, total=False):
+    _: Literal["feedSettings"]
+    exclude_archive: bool
+    open_added: bool
+    expanded_view: bool
+    filter_ids: list[int]
+    for_you_translate_to_lang: str
+    for_you_do_not_translate_langs: list[str]
+
+class InputFeedPost(TypedDict, total=False):
+    _: Literal["inputFeedPost"]
+    peer: dict[str, Any] | Any
+    msg_id: int
+
+class InputFeedPostText(TypedDict, total=False):
+    _: Literal["inputFeedPostText"]
+    text: dict[str, Any] | Any
+
+class FeedHiddenChannel(TypedDict, total=False):
+    _: Literal["feed.hiddenChannel"]
+    peer: dict[str, Any] | Any
+    hidden_at: int
+
+class FeedHiddenChannels(TypedDict, total=False):
+    _: Literal["feed.hiddenChannels"]
+    count: int
+    items: list[dict[str, Any] | Any]
+    chats: list[dict[str, Any] | Any]
+    users: list[dict[str, Any] | Any]
+    next_offset: str
+
 class MTProtoInvokerStub:
     @overload
     async def invoke(self, method: Literal["invokeAfterMsg"], *, msg_id: int = ..., query: dict[str, Any] | Any = ...) -> Any: ...
@@ -11058,6 +11300,20 @@ class MTProtoInvokerStub:
     async def invoke(self, method: Literal["account.toggleWebBrowserSettingsException"], *, delete: bool | None = ..., open_external_browser: bool | None = ..., url: str = ...) -> Any: ...
     @overload
     async def invoke(self, method: Literal["account.deleteWebBrowserSettingsExceptions"]) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["account.requestSimBind"], *, settings: dict[str, Any] | Any = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["account.confirmSimBind"], *, phone_code_hash: str = ..., phone_code: str = ..., sim: dict[str, Any] | Any | None = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["account.requestSimBindOutbound"]) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["account.confirmSimBindOutbound"], *, token: str = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["account.getSimBindState"]) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["account.reportSimState"], *, sim_present: bool | None = ..., sim_changed: bool | None = ..., sim: dict[str, Any] | Any | None = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["account.reportSimBindDiagnostics"], *, events: list[dict[str, Any] | Any] = ...) -> Any: ...
     @overload
     async def invoke(self, method: Literal["users.getUsers"], *, id: list[dict[str, Any] | Any] = ...) -> Any: ...
     @overload
@@ -11675,6 +11931,12 @@ class MTProtoInvokerStub:
     @overload
     async def invoke(self, method: Literal["messages.getTranscriptionModels"], *, version: int = ...) -> Any: ...
     @overload
+    async def invoke(self, method: Literal["messages.reportFeedEvents"], *, events: list[dict[str, Any] | Any] = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["messages.reportNotSpam"], *, peer: dict[str, Any] | Any = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["messages.getVoipModels"], *, version: int = ...) -> Any: ...
+    @overload
     async def invoke(self, method: Literal["updates.getState"]) -> Any: ...
     @overload
     async def invoke(self, method: Literal["updates.getDifference"], *, pts: int = ..., pts_limit: int | None = ..., pts_total_limit: int | None = ..., date: int = ..., qts: int = ..., qts_limit: int | None = ...) -> Any: ...
@@ -11785,7 +12047,7 @@ class MTProtoInvokerStub:
     @overload
     async def invoke(self, method: Literal["channels.updateUsername"], *, channel: dict[str, Any] | Any = ..., username: str = ...) -> Any: ...
     @overload
-    async def invoke(self, method: Literal["channels.joinChannel"], *, channel: dict[str, Any] | Any = ...) -> Any: ...
+    async def invoke(self, method: Literal["channels.joinChannel"], *, for_news: bool | None = ..., channel: dict[str, Any] | Any = ...) -> Any: ...
     @overload
     async def invoke(self, method: Literal["channels.leaveChannel"], *, channel: dict[str, Any] | Any = ...) -> Any: ...
     @overload
@@ -11873,6 +12135,8 @@ class MTProtoInvokerStub:
     @overload
     async def invoke(self, method: Literal["channels.setMainProfileTab"], *, channel: dict[str, Any] | Any = ..., tab: dict[str, Any] | Any = ...) -> Any: ...
     @overload
+    async def invoke(self, method: Literal["channels.editChannelNews"], *, channel: dict[str, Any] | Any = ..., news: bool = ...) -> Any: ...
+    @overload
     async def invoke(self, method: Literal["bots.sendCustomRequest"], *, custom_method: str = ..., params: dict[str, Any] | Any = ...) -> Any: ...
     @overload
     async def invoke(self, method: Literal["bots.answerWebhookJSONQuery"], *, query_id: int = ..., data: dict[str, Any] | Any = ...) -> Any: ...
@@ -11952,6 +12216,16 @@ class MTProtoInvokerStub:
     async def invoke(self, method: Literal["bots.addUsername"], *, bot: dict[str, Any] | Any = ..., username: str = ...) -> Any: ...
     @overload
     async def invoke(self, method: Literal["bots.removeUsername"], *, bot: dict[str, Any] | Any = ..., username: str = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["bots.setBotSettings"], *, bot: dict[str, Any] | Any | None = ..., inline_mode: bool | None = ..., inline_placeholder: str | None = ..., inline_geo: bool | None = ..., inline_feedback: int | None = ..., nochats: bool | None = ..., chat_history: bool | None = ..., business: bool | None = ..., can_manage_bots: bool | None = ..., guestchat: bool | None = ..., guard: bool | None = ..., forum_view: bool | None = ..., forum_can_manage_topics: bool | None = ..., forum_sidebar: bool | None = ..., bot_to_bot_communication_mode: bool | None = ..., callback_mode: str | None = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["bots.getProfileWidgetQueryAnswer"], *, bot: dict[str, Any] | Any = ..., query_type: dict[str, Any] | Any = ..., data: bytes = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["bots.editProfileWidgetData"], *, cache_time: int | None = ..., public_data: str = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["bots.editProfileWidgetChatData"], *, user_id: dict[str, Any] | Any = ..., chat_data: str = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["bots.getProfileWidgetPublicData"], *, bot: dict[str, Any] | Any = ..., hash: int = ...) -> Any: ...
     @overload
     async def invoke(self, method: Literal["payments.getPaymentForm"], *, invoice: dict[str, Any] | Any = ..., theme_params: dict[str, Any] | Any | None = ...) -> Any: ...
     @overload
@@ -12120,6 +12394,8 @@ class MTProtoInvokerStub:
     async def invoke(self, method: Literal["payments.declineStarGiftOnchainOffer"], *, offer_msg_id: int = ...) -> Any: ...
     @overload
     async def invoke(self, method: Literal["payments.cancelStarGiftOnchainOffer"], *, offer_msg_id: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["payments.getResaleStarGiftsMerged"], *, sort_by_price: bool | None = ..., sort_by_num: bool | None = ..., sort_desc: bool | None = ..., stars_only: bool | None = ..., ton_only: bool | None = ..., attributes_hash: int | None = ..., gift_ids: list[int] = ..., attributes: list[dict[str, Any] | Any] | None = ..., query: str | None = ..., offset: str = ..., limit: int = ...) -> Any: ...
     @overload
     async def invoke(self, method: Literal["stickers.createStickerSet"], *, masks: bool | None = ..., emojis: bool | None = ..., text_color: bool | None = ..., user_id: dict[str, Any] | Any = ..., title: str = ..., short_name: str = ..., thumb: dict[str, Any] | Any | None = ..., stickers: list[dict[str, Any] | Any] = ..., software: str | None = ...) -> Any: ...
     @overload
@@ -12476,5 +12752,41 @@ class MTProtoInvokerStub:
     async def invoke(self, method: Literal["wallet.tonConnectGetSessions"]) -> Any: ...
     @overload
     async def invoke(self, method: Literal["wallet.setCardStickers"], *, stickers: list[dict[str, Any] | Any] = ..., bg_nft_address: str | None = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["wallet.getStakingInfo"]) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["wallet.stake"], *, stake_all: bool | None = ..., amount: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["wallet.unstake"], *, withdraw_all: bool | None = ..., amount: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.getFeed"], *, offset_to_max_read: bool | None = ..., filter_id: int = ..., settings: dict[str, Any] | Any | None = ..., offset_position: dict[str, Any] | Any | None = ..., add_offset: int = ..., limit: int = ..., max_position: dict[str, Any] | Any | None = ..., min_position: dict[str, Any] | Any | None = ..., hash: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.readFeed"], *, filter_id: int = ..., max_position: dict[str, Any] | Any = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.getForYou"], *, refresh: bool | None = ..., query: str | None = ..., limit: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.getInterestCategories"], *, hash: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.setInterestCategories"], *, category_ids: list[int] = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.likePost"], *, peer: dict[str, Any] | Any = ..., msg_id: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.dislikePost"], *, peer: dict[str, Any] | Any = ..., msg_id: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.getSponsoredMessages"], *, for_you: bool | None = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.getSettings"]) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.setSelectedTab"], *, open_added: bool = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.setExpandedView"], *, expanded_view: bool = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.setForYouSettings"], *, translate_to_lang: str | None = ..., do_not_translate_langs: list[str] | None = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.translatePosts"], *, posts: list[dict[str, Any] | Any] = ..., to_lang: str = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.getHiddenChannels"], *, query: str | None = ..., offset: str = ..., limit: int = ...) -> Any: ...
+    @overload
+    async def invoke(self, method: Literal["feed.setChannelHidden"], *, channel: dict[str, Any] | Any = ..., hidden: bool = ...) -> Any: ...
     @overload
     async def invoke(self, method: str, **params: Any) -> Any: ...

@@ -43,6 +43,15 @@ class _StudioCaptureAdapter:
         else:
             self.outputs.append(item)
 
+    @staticmethod
+    def _chat_id_int(chat_id: int | str) -> int:
+        if isinstance(chat_id, int):
+            return chat_id
+        try:
+            return int(str(chat_id).strip())
+        except ValueError:
+            return 0
+
     def _next_id(self) -> int:
         self._studio._msg_seq += 1
         return self._studio._msg_seq
@@ -56,7 +65,7 @@ class _StudioCaptureAdapter:
         parse_mode: str | None = "html",
         **kwargs: Any,
     ) -> MessageEvent:
-        cid = int(chat_id)
+        cid = self._chat_id_int(chat_id)
         if len(text) > _TG_MAX_TEXT:
             self._studio.metrics.rpc_errors += 1
             self._emit(
@@ -93,7 +102,7 @@ class _StudioCaptureAdapter:
         parse_mode: str | None = "html",
         **kwargs: Any,
     ) -> MessageEvent:
-        cid = int(chat_id)
+        cid = self._chat_id_int(chat_id)
         mid = int(message_id)
         if len(text) > _TG_MAX_TEXT:
             self._studio.metrics.rpc_errors += 1
@@ -133,7 +142,7 @@ class _StudioCaptureAdapter:
         return MessageEvent(id=mid, chat=ChatRef(id=cid, type=self._chat_type), sender=None, text=text)
 
     async def delete_messages(self, chat_id: int | str, message_ids: list[int], *, revoke: bool = True) -> int:
-        cid = int(chat_id)
+        cid = self._chat_id_int(chat_id)
         for mid in message_ids:
             self._studio._message_state.pop((cid, int(mid)), None)
         self._studio.metrics.rpc_total += 1
@@ -148,11 +157,12 @@ class _StudioCaptureAdapter:
         show_alert: bool = False,
         url: str | None = None,
         cache_time: int | None = None,
-    ) -> None:
+    ) -> bool:
         self._studio.metrics.rpc_total += 1
         self._emit(
             {"action": "answer_callback", "callback_id": callback_id, "text": text, "show_alert": show_alert}
         )
+        return True
 
     async def send_photo(self, chat_id: int | str, photo: Any, *, caption: str = "", **kwargs: Any) -> MessageEvent:
         return await self._capture_media(chat_id, "photo", str(photo), caption, **kwargs)
@@ -226,7 +236,7 @@ class _StudioCaptureAdapter:
 
     async def send_message_draft(self, chat_id: int | str, draft_id: int, text: str, **kwargs: Any) -> bool:
         del kwargs
-        self._emit({"action": "draft", "chat_id": int(chat_id), "draft_id": draft_id, "text": text})
+        self._emit({"action": "draft", "chat_id": self._chat_id_int(chat_id), "draft_id": draft_id, "text": text})
         return True
 
     async def send_poll(self, chat_id: int | str, question: str, options: list[Any], **kwargs: Any) -> MessageEvent:
@@ -234,13 +244,13 @@ class _StudioCaptureAdapter:
         return await self.send_message(chat_id, f"[Poll] {question}: {', '.join(str(o) for o in options)}")
 
     async def send_reaction(self, chat_id: int | str, message_id: int, emoji: str | None = None) -> None:
-        self._emit({"action": "reaction", "chat_id": int(chat_id), "message_id": int(message_id), "emoji": emoji})
+        self._emit({"action": "reaction", "chat_id": self._chat_id_int(chat_id), "message_id": int(message_id), "emoji": emoji})
 
     async def get_chat(self, chat_id: int | str) -> ChatRef:
-        return ChatRef(id=int(chat_id), type=self._chat_type)
+        return ChatRef(id=self._chat_id_int(chat_id), type=self._chat_type)
 
     async def send_chat_action(self, chat_id: int | str, action: str) -> bool:
-        self._emit({"action": "chat_action", "chat_id": int(chat_id), "chat_action": action})
+        self._emit({"action": "chat_action", "chat_id": self._chat_id_int(chat_id), "chat_action": action})
         return True
 
     async def _capture_media(
@@ -251,7 +261,7 @@ class _StudioCaptureAdapter:
         caption: str,
         **kwargs: Any,
     ) -> MessageEvent:
-        cid = int(chat_id)
+        cid = self._chat_id_int(chat_id)
         mid = self._next_id()
         self._studio.metrics.rpc_total += 1
         self._emit(
@@ -396,7 +406,7 @@ class ShirdalStudio:
         max_body_bytes = 1_048_576
         try:
             try:
-                raw_hdr = await reader.readuntil(b"\r\n\r\n")
+                raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
             except Exception:
                 return
 
@@ -425,7 +435,6 @@ class ShirdalStudio:
                             bad_content_length = True
                     except ValueError:
                         bad_content_length = True
-                    break
 
             if bad_content_length:
                 status = "400 Bad Request"
@@ -435,8 +444,12 @@ class ShirdalStudio:
                 resp_body = json.dumps({"error": "Request body too large"}).encode("utf-8")
             else:
                 try:
-                    body = await reader.readexactly(content_len) if content_len > 0 else b""
-                except asyncio.IncompleteReadError:
+                    body = (
+                        await asyncio.wait_for(reader.readexactly(content_len), timeout=10.0)
+                        if content_len > 0
+                        else b""
+                    )
+                except (asyncio.IncompleteReadError, TimeoutError):
                     status = "400 Bad Request"
                     resp_body = json.dumps({"error": "Incomplete request body"}).encode("utf-8")
                 else:
@@ -448,7 +461,9 @@ class ShirdalStudio:
                         if "?" in raw_path:
                             q_tok = (parse_qs(raw_path.split("?", 1)[1]).get("token") or [""])[0]
                         supplied = headers.get("x-studio-token") or bearer or q_tok
-                        authorized = bool(supplied) and hmac.compare_digest(supplied, self.token)
+                        authorized = bool(supplied) and hmac.compare_digest(
+                            supplied.encode("utf-8"), self.token.encode("utf-8")
+                        )
                     if not authorized:
                         status = "401 Unauthorized"
                         resp_body = json.dumps({"error": "Unauthorized"}).encode("utf-8")
@@ -481,20 +496,22 @@ class ShirdalStudio:
                             if not isinstance(req, dict):
                                 raise ValueError("JSON body must be an object")
                             reply_to_raw = req.get("reply_to_id")
-                            outputs = await self.simulate(
-                                chat_id=int(req.get("chat_id", 1001)),
-                                user_id=int(req.get("user_id", 1001)),
-                                chat_type=str(req.get("chat_type", "private")),
-                                is_outgoing=bool(req.get("is_outgoing", False)),
-                                text=str(req.get("text", "")),
-                                callback_data=req.get("callback_data"),
-                                message_id=int(req.get("message_id", 1)),
-                                reply_to_id=int(reply_to_raw) if reply_to_raw is not None else None,
-                            )
-                            resp_body = json.dumps({"outputs": outputs}, ensure_ascii=False).encode("utf-8")
+                            sim_kwargs: dict[str, Any] = {
+                                "chat_id": int(req.get("chat_id", 1001)),
+                                "user_id": int(req.get("user_id", 1001)),
+                                "chat_type": str(req.get("chat_type", "private")),
+                                "is_outgoing": bool(req.get("is_outgoing", False)),
+                                "text": str(req.get("text", "")),
+                                "callback_data": req.get("callback_data"),
+                                "message_id": int(req.get("message_id", 1)),
+                                "reply_to_id": int(reply_to_raw) if reply_to_raw is not None else None,
+                            }
                         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
                             status = "400 Bad Request"
                             resp_body = json.dumps({"error": f"Invalid simulation payload: {exc}"}).encode("utf-8")
+                        else:
+                            outputs = await self.simulate(**sim_kwargs)
+                            resp_body = json.dumps({"outputs": outputs}, ensure_ascii=False, default=str).encode("utf-8")
                     else:
                         status = "404 Not Found"
                         resp_body = json.dumps({"error": "Not found"}).encode("utf-8")
@@ -505,8 +522,11 @@ class ShirdalStudio:
                 f"Content-Length: {len(resp_body)}\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("ascii")
-            writer.write(hdr + resp_body)
-            await writer.drain()
+            try:
+                writer.write(hdr + resp_body)
+                await writer.drain()
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                pass
         finally:
             writer.close()
             try:

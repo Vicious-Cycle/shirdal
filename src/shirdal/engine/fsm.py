@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
@@ -80,7 +81,7 @@ class MemoryStorage:
         sweep_interval: float = 60.0,
         max_records: int | None = 50_000,
     ) -> None:
-        self._records: dict[FSMKey, _Record] = {}
+        self._records: OrderedDict[FSMKey, _Record] = OrderedDict()
         self.ttl = ttl
         self.sweep_interval = max(0.01, float(sweep_interval))
         self.max_records = max_records
@@ -106,9 +107,8 @@ class MemoryStorage:
         if self.ttl is not None and now >= self._next_sweep_at:
             self.purge_expired(now)
         if self.max_records is not None and len(self._records) > self.max_records:
-            overflow = len(self._records) - self.max_records
-            for old_key in list(self._records.keys())[:overflow]:
-                self._records.pop(old_key, None)
+            while len(self._records) > self.max_records:
+                self._records.popitem(last=False)
 
     def _get_valid(self, key: FSMKey) -> _Record | None:
         now = time.monotonic()
@@ -121,13 +121,18 @@ class MemoryStorage:
             return None
         return rec
 
-    def _touch(self, rec: _Record) -> None:
+    def _touch(self, key: FSMKey, rec: _Record) -> None:
+        if key in self._records:
+            self._records.move_to_end(key)
         if self.ttl is not None:
             rec.expires_at = time.monotonic() + self.ttl
 
     async def get_state(self, key: FSMKey) -> str | None:
         rec = self._get_valid(key)
-        return rec.state if rec else None
+        if rec is None:
+            return None
+        self._records.move_to_end(key)
+        return rec.state
 
     async def set_state(self, key: FSMKey, state: str | None) -> None:
         rec = self._get_valid(key)
@@ -135,12 +140,15 @@ class MemoryStorage:
             rec = _Record()
             self._records[key] = rec
         rec.state = state
-        self._touch(rec)
+        self._touch(key, rec)
         self._maybe_sweep(time.monotonic())
 
     async def get_data(self, key: FSMKey) -> dict[str, Any]:
         rec = self._get_valid(key)
-        return dict(rec.data) if rec else {}
+        if rec is None:
+            return {}
+        self._records.move_to_end(key)
+        return dict(rec.data)
 
     async def update_data(self, key: FSMKey, **kwargs: Any) -> dict[str, Any]:
         rec = self._get_valid(key)
@@ -148,7 +156,7 @@ class MemoryStorage:
             rec = _Record()
             self._records[key] = rec
         rec.data.update(kwargs)
-        self._touch(rec)
+        self._touch(key, rec)
         self._maybe_sweep(time.monotonic())
         return dict(rec.data)
 

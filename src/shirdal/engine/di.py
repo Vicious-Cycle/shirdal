@@ -87,7 +87,8 @@ def wrap_di_handler(handler: Callable[..., Awaitable[Any]]) -> Callable[[Context
                     elif inspect.iscoroutinefunction(fn):
                         kwargs[name] = await fn(*call_args)
                     else:
-                        kwargs[name] = fn(*call_args)
+                        val = fn(*call_args)
+                        kwargs[name] = await val if inspect.isawaitable(val) else val
             return await handler(ctx, **kwargs)
 
     return _di_wrapper

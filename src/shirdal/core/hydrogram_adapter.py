@@ -116,12 +116,35 @@ class HydrogramAdapter:
         return self._connected
 
     async def connect(self) -> None:
+        pending: list[UpdateEvent] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None:
+                pending.append(item)
+        for item in pending:
+            try:
+                self._queue.put_nowait(item)
+            except asyncio.QueueFull:
+                break
         await self._client.start()
         self._connected = True
 
     async def disconnect(self) -> None:
         self._connected = False
-        await self._queue.put(None)
+        try:
+            self._queue.put_nowait(None)
+        except asyncio.QueueFull:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
         await self._client.stop()
 
     def _map_error(self, exc: Exception) -> AdapterError:
@@ -153,7 +176,17 @@ class HydrogramAdapter:
                 ReplyKeyboardRemove,
             )
         except ImportError:
-            return reply_markup
+            try:
+                from pyrogram.types import (  # type: ignore[import-not-found]
+                    ForceReply,
+                    InlineKeyboardButton,
+                    InlineKeyboardMarkup,
+                    KeyboardButton,
+                    ReplyKeyboardMarkup,
+                    ReplyKeyboardRemove,
+                )
+            except ImportError:
+                return reply_markup
         if reply_markup.get("remove_keyboard"):
             return ReplyKeyboardRemove(selective=bool(reply_markup.get("selective")))
         if reply_markup.get("force_reply"):
@@ -209,13 +242,16 @@ class HydrogramAdapter:
         pm = parse_mode.lower()
         try:
             from hydrogram.enums import ParseMode  # type: ignore[import-not-found]
-            if pm == "html":
-                return ParseMode.HTML
-            if pm in ("markdown", "markdownv2", "md"):
-                return ParseMode.MARKDOWN
-            return ParseMode.DISABLED
         except ImportError:
-            return "html" if pm == "html" else ("markdown" if pm in ("markdown", "markdownv2", "md") else None)
+            try:
+                from pyrogram.enums import ParseMode  # type: ignore[import-not-found]
+            except ImportError:
+                return parse_mode
+        if pm == "html":
+            return ParseMode.HTML
+        if pm in ("markdown", "markdownv2", "md"):
+            return ParseMode.MARKDOWN
+        return ParseMode.DISABLED
 
     async def send_message(
         self,
@@ -412,17 +448,34 @@ class HydrogramAdapter:
         parse_mode: str | None = "html",
     ) -> list[MessageEvent]:
         try:
-            from hydrogram.types import InputMediaDocument  # type: ignore[import-not-found]
+            try:
+                from hydrogram.types import (  # type: ignore[import-not-found]
+                    InputMediaDocument,
+                    InputMediaPhoto,
+                    InputMediaVideo,
+                )
+            except ImportError:
+                from pyrogram.types import (  # type: ignore[import-not-found]
+                    InputMediaDocument,
+                    InputMediaPhoto,
+                    InputMediaVideo,
+                )
 
             pm = self._map_parse_mode(parse_mode)
-            group = [
-                InputMediaDocument(
-                    item,
-                    caption=caption if idx == 0 else "",
+            group = []
+            for idx, item in enumerate(media_items):
+                item_kw: dict[str, Any] = {
+                    "caption": caption if idx == 0 else "",
                     **({"parse_mode": pm} if pm is not None and idx == 0 else {}),
-                )
-                for idx, item in enumerate(media_items)
-            ]
+                }
+                media_cls = InputMediaDocument
+                if isinstance(item, (str, Path)):
+                    ext = Path(str(item)).suffix.lower()
+                    if ext in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
+                        media_cls = InputMediaPhoto
+                    elif ext in (".mp4", ".mov", ".mkv", ".webm"):
+                        media_cls = InputMediaVideo
+                group.append(media_cls(item, **item_kw))
             sent_list = await self._client.send_media_group(
                 chat_id, group, reply_to_message_id=reply_to
             )
@@ -439,18 +492,26 @@ class HydrogramAdapter:
         thumbnail: bool = False,
         **kwargs: Any,
     ) -> Path | bytes:
-        del thumbnail, kwargs
+        del kwargs
+        if thumbnail:
+            raise AdapterError("Thumbnail download is not supported by HydrogramAdapter")
         try:
             target = message.raw if message.raw is not None else message.id
             if destination is not None:
                 out = await self._client.download_media(
                     target, file_name=str(destination), progress=progress
                 )
+                if out is None:
+                    raise AdapterError("Message has no downloadable media")
                 return Path(out)
             buf = await self._client.download_media(
                 target, in_memory=True, progress=progress
             )
+            if buf is None:
+                raise AdapterError("Message has no downloadable media")
             return buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+        except AdapterError:
+            raise
         except Exception as exc:
             raise self._map_error(exc) from exc
 
@@ -497,7 +558,12 @@ class HydrogramAdapter:
         until_date: int | None = None,
     ) -> None:
         try:
-            await self._client.ban_chat_member(chat_id, user_id)
+            kwargs: dict[str, Any] = {}
+            if until_date is not None:
+                from datetime import datetime, timezone
+
+                kwargs["until_date"] = datetime.fromtimestamp(until_date, tz=timezone.utc)
+            await self._client.ban_chat_member(chat_id, user_id, **kwargs)
         except Exception as exc:
             raise self._map_error(exc) from exc
 
@@ -519,10 +585,18 @@ class HydrogramAdapter:
         until_date: int | None = None,
     ) -> None:
         try:
-            from hydrogram.types import ChatPermissions  # type: ignore[import-not-found]
+            try:
+                from hydrogram.types import ChatPermissions  # type: ignore[import-not-found]
+            except ImportError:
+                from pyrogram.types import ChatPermissions  # type: ignore[import-not-found,no-redef]
 
+            kwargs: dict[str, Any] = {}
+            if until_date is not None:
+                from datetime import datetime, timezone
+
+                kwargs["until_date"] = datetime.fromtimestamp(until_date, tz=timezone.utc)
             await self._client.restrict_chat_member(
-                chat_id, user_id, ChatPermissions()
+                chat_id, user_id, ChatPermissions(), **kwargs
             )
         except Exception as exc:
             raise self._map_error(exc) from exc

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from pathlib import Path
 
@@ -18,7 +19,7 @@ _TELEGRAM_DCS: dict[int, tuple[str, int]] = {
 
 
 def _save_auth_metadata(dst_path: Path, user_id: int, is_bot: bool) -> None:
-    with sqlite3.connect(dst_path) as conn:
+    with contextlib.closing(sqlite3.connect(dst_path)) as conn, conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS mtproto_auth (
@@ -52,7 +53,7 @@ def migrate_pyrogram_session(src_path: str | Path, dst_path: str | Path) -> MTPr
     if not src.exists():
         raise FileNotFoundError(f"Source session file not found: {src}")
 
-    with sqlite3.connect(src) as conn:
+    with contextlib.closing(sqlite3.connect(src)) as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
         if not {"dc_id", "auth_key"}.issubset(cols):
             raise ValueError(f"{src} is not a valid Pyrogram/Kurigram session database.")
@@ -67,6 +68,8 @@ def migrate_pyrogram_session(src_path: str | Path, dst_path: str | Path) -> MTPr
         raise ValueError(f"No session row found in {src}")
 
     dc_id = int(row[0])
+    if row[1] is None:
+        raise ValueError(f"Source session {src} has NULL auth_key.")
     auth_key_raw = bytes(row[1])
     host, port = _TELEGRAM_DCS.get(dc_id, _TELEGRAM_DCS[2])
     state = MTProtoSessionState(
@@ -74,7 +77,7 @@ def migrate_pyrogram_session(src_path: str | Path, dst_path: str | Path) -> MTPr
         host=host,
         port=port,
         auth_key=AuthKey(auth_key_raw),
-        layer=234,
+        layer=237,
     )
     state.save_sqlite(dst)
 
@@ -95,7 +98,7 @@ def migrate_telethon_session(src_path: str | Path, dst_path: str | Path) -> MTPr
     if not src.exists():
         raise FileNotFoundError(f"Source session file not found: {src}")
 
-    with sqlite3.connect(src) as conn:
+    with contextlib.closing(sqlite3.connect(src)) as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
         if not {"dc_id", "server_address", "port", "auth_key"}.issubset(cols):
             raise ValueError(f"{src} is not a valid Telethon session database.")
@@ -109,13 +112,15 @@ def migrate_telethon_session(src_path: str | Path, dst_path: str | Path) -> MTPr
     dc_id = int(row[0])
     host = str(row[1]) or _TELEGRAM_DCS.get(dc_id, _TELEGRAM_DCS[2])[0]
     port = int(row[2]) or 443
+    if row[3] is None:
+        raise ValueError(f"Source session {src} has NULL auth_key.")
     auth_key_raw = bytes(row[3])
     state = MTProtoSessionState(
         dc_id=dc_id,
         host=host,
         port=port,
         auth_key=AuthKey(auth_key_raw),
-        layer=234,
+        layer=237,
     )
     state.save_sqlite(dst)
     return state
@@ -136,7 +141,7 @@ def detect_and_migrate_session(
     if kind != "auto":
         raise ValueError(f"Unsupported source session type: {source_type!r}")
 
-    with sqlite3.connect(Path(src_path)) as conn:
+    with contextlib.closing(sqlite3.connect(Path(src_path))) as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
     if "server_address" in cols:
         return migrate_telethon_session(src_path, dst_path)

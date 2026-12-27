@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import logging
 import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, overload
+from typing import Any, ClassVar, overload
 
 from shirdal.core.adapter import TransportAdapter
 from shirdal.core.events import EventType, UpdateEvent
@@ -24,8 +25,9 @@ _LOG = logging.getLogger("shirdal")
 
 
 class Shirdal:
-    _gc_frozen_once: ClassVar[bool] = False
     """Main entry point for a shirdal Telegram bot or MTProto client."""
+
+    _gc_frozen_once: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -310,6 +312,8 @@ class Shirdal:
                 print(file=sys.stdout, flush=True)
 
     async def start(self) -> None:
+        if self._running:
+            return
         gold, _, _, _, _, reset = self._banner_palette()
         self._emit_line(f"{gold}Bot is running...{reset}")
 
@@ -361,16 +365,22 @@ class Shirdal:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
             self._tasks.clear()
         await self.adapter.disconnect()
-        close_fn = getattr(self.dispatcher.storage, "close", None)
-        if callable(close_fn):
-            close_fn()
+        aclose_fn = getattr(self.dispatcher.storage, "aclose", None)
+        if callable(aclose_fn):
+            await aclose_fn()
+        else:
+            close_fn = getattr(self.dispatcher.storage, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
 
     async def _dispatch_update(self, update: UpdateEvent) -> None:
         await self.dispatcher.dispatch(update, self.adapter)
 
     async def serve(self) -> None:
-        await self.start()
         try:
+            await self.start()
             async for update in self.adapter.listen():
                 if not self._running:
                     break

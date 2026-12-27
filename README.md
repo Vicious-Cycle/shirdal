@@ -85,16 +85,18 @@ pip install git+https://github.com/Vicious-Cycle/shirdal.git
 **Optional dependencies**
 
 ```bash
-pip install "shirdal[fast]"       # uvloop + msgspec + shircrypt (4.67x faster crypto)
+pip install "shirdal[fast]"       # uvloop + msgspec + aiohttp (fast HTTP & loop)
 pip install "shirdal[shircrypt]"  # Rust-accelerated AES-IGE / CTR / KDF
 pip install "shirdal[yasinql]"    # Lock-free sharded YasinQL FSM & chat cache
 pip install "shirdal[redis]"      # Distributed Redis FSM & chat cache
 pip install "shirdal[telethon]"   # Telethon adapter
+pip install "shirdal[all]"        # All optional extras (incl. aiohttp & yasinql)
 ```
 
 ## Resources
 
 - Check out the [**Documentation**](https://vicious-cycle.github.io/shirdal/) for full guides, `HybridAdapter`, `FSM`, and auto-generated API Reference.
+- Read the [**Native MTProto 2.0 Guide**](docs/native-mtproto.md) for bot/user login, session encryption, transports, proxies, DC migration, and CDN downloads.
 - Download the [**AI Docs (.zip)**](https://raw.githubusercontent.com/Vicious-Cycle/shirdal/main/docs/shirdal-llms.zip) for offline reading or AI assistants.
 - Explore [**shircrypt**](https://github.com/Vicious-Cycle/shircrypt) for Rust MTProto 2.0 cryptography benchmarks.
 - Contributions and security reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

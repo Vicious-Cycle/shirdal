@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import struct
@@ -178,7 +179,16 @@ class FileTransferManager:
                 md5_hasher.update(chunk_data)
             task = asyncio.create_task(_send_part(idx, chunk_data))
             pending.add(task)
-            task.add_done_callback(pending.discard)
+
+            def _on_done(t: asyncio.Task[None]) -> None:
+                nonlocal first_error
+                pending.discard(t)
+                if not t.cancelled():
+                    exc = t.exception()
+                    if exc is not None and first_error is None:
+                        first_error = exc
+
+            task.add_done_callback(_on_done)
 
         part_idx = 0
         buf = bytearray()
@@ -305,32 +315,42 @@ class FileTransferManager:
         """Stream downloaded chunks directly to disk without buffering the whole file in RAM."""
         dest = Path(destination)
         dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".part")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
 
-        if total_size is not None:
-            offsets = list(range(0, total_size, self.chunk_size))
-            downloaded = 0
-            with dest.open("wb") as f:
-                for i in range(0, len(offsets), self.workers):
-                    batch = offsets[i : i + self.workers]
-                    chunks = await asyncio.gather(
-                        *(get_part_fn(off, self.chunk_size) for off in batch)
-                    )
-                    for chunk in chunks:
-                        if chunk:
-                            await asyncio.to_thread(f.write, chunk)
-                            downloaded += len(chunk)
-                            await self._emit_progress(progress, downloaded, total_size)
+        try:
+            if total_size is not None:
+                offsets = list(range(0, total_size, self.chunk_size))
+                downloaded = 0
+                with tmp_path.open("wb") as f:
+                    for i in range(0, len(offsets), self.workers):
+                        batch = offsets[i : i + self.workers]
+                        chunks = await asyncio.gather(
+                            *(get_part_fn(off, self.chunk_size) for off in batch)
+                        )
+                        for chunk in chunks:
+                            if chunk:
+                                await asyncio.to_thread(f.write, chunk)
+                                downloaded += len(chunk)
+                                await self._emit_progress(progress, downloaded, total_size)
+                os.replace(tmp_path, dest)
+                return dest
+
+            offset = 0
+            with tmp_path.open("wb") as f:
+                while True:
+                    chunk = await get_part_fn(offset, self.chunk_size)
+                    if not chunk:
+                        break
+                    await asyncio.to_thread(f.write, chunk)
+                    offset += len(chunk)
+                    await self._emit_progress(progress, offset, offset)
+                    if len(chunk) < self.chunk_size:
+                        break
+            os.replace(tmp_path, dest)
             return dest
-
-        offset = 0
-        with dest.open("wb") as f:
-            while True:
-                chunk = await get_part_fn(offset, self.chunk_size)
-                if not chunk:
-                    break
-                await asyncio.to_thread(f.write, chunk)
-                offset += len(chunk)
-                await self._emit_progress(progress, offset, offset)
-                if len(chunk) < self.chunk_size:
-                    break
-        return dest
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise

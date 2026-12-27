@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import hashlib
+import json
 import os
 import struct
 import getpass
@@ -61,6 +64,7 @@ _CHANNEL_OFFSET = 1_000_000_000_000
 _DOWNLOAD_CHUNK = 512 * 1024
 _BIG_FILE = 10 * 1024 * 1024
 _MEDIA_CACHE_SIZE = 2000
+_CHAT_INFO_CACHE_SIZE = 4096
 
 
 class RPCError(AdapterError):
@@ -132,7 +136,12 @@ class _HTMLToEntities(html.parser.HTMLParser):
         elif t == "blockquote":
             ent = {"_": "messageEntityBlockquote", "collapsed": "expandable" in a}
         elif t == "tg-emoji" and a.get("emoji-id"):
-            ent = {"_": "messageEntityCustomEmoji", "document_id": int(a["emoji-id"] or 0)}
+            try:
+                doc_id = int(a["emoji-id"] or 0)
+            except ValueError:
+                doc_id = 0
+            if doc_id:
+                ent = {"_": "messageEntityCustomEmoji", "document_id": doc_id}
         elif t == "a" and a.get("href"):
             ent = {"_": "messageEntityTextUrl", "url": a["href"]}
         if t == "code" and self._stack and self._stack[-1][0] == "pre":
@@ -250,19 +259,23 @@ class _AuthStore:
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(path) as conn:
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS shirdal_auth (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     user_id INTEGER, is_bot INTEGER,
-                    pts INTEGER, qts INTEGER, date INTEGER, seq INTEGER)"""
+                    pts INTEGER, qts INTEGER, date INTEGER, seq INTEGER,
+                    channel_pts TEXT)"""
             )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(shirdal_auth)").fetchall()}
+            if "channel_pts" not in cols:
+                conn.execute("ALTER TABLE shirdal_auth ADD COLUMN channel_pts TEXT")
         secure_file(path)
 
     def load(self) -> tuple[int, bool, int, int, int, int] | None:
         if self.path is None or not self.path.exists():
             return None
-        with sqlite3.connect(self.path) as conn:
+        with contextlib.closing(sqlite3.connect(self.path)) as conn:
             try:
                 row = conn.execute(
                     "SELECT user_id, is_bot, pts, qts, date, seq FROM shirdal_auth WHERE id=1"
@@ -273,16 +286,38 @@ class _AuthStore:
             return None
         return int(row[0]), bool(row[1]), *(int(x or 0) for x in row[2:])  # type: ignore[return-value]
 
+    def load_channel_pts(self) -> dict[int, int]:
+        if self.path is None or not self.path.exists():
+            return {}
+        with contextlib.closing(sqlite3.connect(self.path)) as conn:
+            try:
+                row = conn.execute(
+                    "SELECT channel_pts FROM shirdal_auth WHERE id=1"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return {}
+        if row is None or not row[0]:
+            return {}
+        try:
+            parsed = json.loads(row[0])
+            if isinstance(parsed, dict):
+                return {int(k): int(v) for k, v in parsed.items()}
+        except (ValueError, TypeError):
+            return {}
+        return {}
+
     def save(self, user_id: int, is_bot: bool, st: UpdateStateTracker) -> None:
         if self.path is None:
             return
-        with sqlite3.connect(self.path) as conn:
+        ch_pts_json = json.dumps({str(k): int(v) for k, v in st.channel_pts.items()})
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute(
-                """INSERT INTO shirdal_auth (id, user_id, is_bot, pts, qts, date, seq)
-                VALUES (1, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO shirdal_auth (id, user_id, is_bot, pts, qts, date, seq, channel_pts)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, is_bot=excluded.is_bot,
-                pts=excluded.pts, qts=excluded.qts, date=excluded.date, seq=excluded.seq""",
-                (user_id, int(is_bot), st.pts, st.qts, st.date, st.seq),
+                pts=excluded.pts, qts=excluded.qts, date=excluded.date, seq=excluded.seq,
+                channel_pts=excluded.channel_pts""",
+                (user_id, int(is_bot), st.pts, st.qts, st.date, st.seq, ch_pts_json),
             )
         secure_file(self.path)
 
@@ -375,16 +410,20 @@ class NativeMTProtoAdapter:
         if saved is not None:
             self.self_id, self.is_bot, pts, qts, date, seq = saved
             self.updates.pts, self.updates.qts, self.updates.date, self.updates.seq = pts, qts, date, seq
+            self.updates.channel_pts.update(self._store.load_channel_pts())
             self._authorized = True
 
         self._sender = self._make_sender(self.state, main=True)
         self._file_senders: dict[int, MTProtoSender] = {}
         self._file_sender_locks: dict[int, asyncio.Lock] = {}
+        self._cdn_senders: dict[int, MTProtoSender] = {}
+        self._cdn_sender_locks: dict[int, asyncio.Lock] = {}
         self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue(maxsize=RuntimeProfile.auto().webhook_queue_size)
         self._connected = False
         self._diff_lock = asyncio.Lock()
         self._diff_rerun = False
-        self._chat_info: dict[int, tuple[str, str | None]] = {}
+        self._channel_diff_locks: dict[int, asyncio.Lock] = {}
+        self._chat_info: OrderedDict[int, tuple[str, str | None]] = OrderedDict()
         self._media: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
         self._dialogs_loaded = False
         self._all_dialogs_scanned = False
@@ -484,16 +523,47 @@ class NativeMTProtoAdapter:
 
     async def disconnect(self) -> None:
         self._connected = False
-        for t in list(self._bg):
-            t.cancel()
-        await self._sender.disconnect()
-        for s in self._file_senders.values():
-            await s.disconnect()
-        self._file_senders.clear()
-        self._save_session()
-        self._save_auth()
-        self.peers.close()
-        await self._queue.put(None)
+        try:
+            bg_tasks = list(self._bg)
+            for t in bg_tasks:
+                t.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+            await self._sender.disconnect()
+            for s in self._file_senders.values():
+                await s.disconnect()
+            self._file_senders.clear()
+            for s in self._cdn_senders.values():
+                await s.disconnect()
+            self._cdn_senders.clear()
+            self._save_session()
+            self._save_auth()
+        finally:
+            self.peers.close()
+            try:
+                self._queue.put_nowait(None)
+            except asyncio.QueueFull:
+                try:
+                    self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    self._queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+    def _enqueue_event(self, event: UpdateEvent) -> None:
+        try:
+            self._queue.put_nowait(event)
+        except asyncio.QueueFull:
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._queue.get_nowait()
+            try:
+                self._queue.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+            _LOG.warning("Update queue full; dropped oldest event and triggering sync_updates_state().")
+            self._spawn(self.sync_updates_state())
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -502,12 +572,20 @@ class NativeMTProtoAdapter:
 
     async def _switch_dc(self, dc_id: int) -> None:
         _LOG.info("Migrating to DC %s", dc_id)
-        await self._sender.disconnect()
-        host, port = TELEGRAM_DCS[dc_id]
-        self.state = MTProtoSessionState(dc_id=dc_id, host=host, port=port, layer=self.schema.layer)
-        self._sender = self._make_sender(self.state, main=True)
-        await self._sender.connect()
-        self._save_session()
+        try:
+            await self._sender.disconnect()
+            dc_addr = TELEGRAM_DCS.get(dc_id)
+            if dc_addr is None:
+                raise AdapterError(f"Unknown Telegram DC id: {dc_id}")
+            host, port = dc_addr
+            self.state = MTProtoSessionState(dc_id=dc_id, host=host, port=port, layer=self.schema.layer)
+            self._sender = self._make_sender(self.state, main=True)
+            await self._sender.connect()
+            self._save_session()
+        except BaseException:
+            self._connected = False
+            self._file_sender_locks.clear()
+            raise
 
     # ---------------------------------------------------------------- invoking
     async def invoke_raw(self, tl_payload: bytes, *, _sender: MTProtoSender | None = None) -> bytes:
@@ -771,44 +849,49 @@ class NativeMTProtoAdapter:
             _LOG.warning("Failed to sync updates state: %s", exc)
 
     async def _sync_channel(self, channel_id: int) -> None:
-        rec = self.peers.get("channel", channel_id)
-        pts = self.updates.channel_pts.get(channel_id, 0)
-        if rec is None or pts == 0:
-            return
-        try:
-            for _ in range(20):
-                diff = await self.call(
-                    "updates.getChannelDifference",
-                    channel={"_": "inputChannel", "channel_id": channel_id, "access_hash": rec.access_hash},
-                    filter={"_": "channelMessagesFilterEmpty"},
-                    pts=pts,
-                    limit=100,
-                )
-                kind = diff.get("_")
-                if kind == "updates.channelDifferenceEmpty":
-                    self.updates.channel_pts[channel_id] = diff["pts"]
-                    return
-                if kind == "updates.channelDifferenceTooLong":
+        lock = self._channel_diff_locks.setdefault(channel_id, asyncio.Lock())
+        async with lock:
+            rec = self.peers.get("channel", channel_id)
+            pts = self.updates.channel_pts.get(channel_id, 0)
+            if rec is None or pts == 0:
+                return
+            try:
+                for _ in range(20):
+                    diff = await self.call(
+                        "updates.getChannelDifference",
+                        channel={"_": "inputChannel", "channel_id": channel_id, "access_hash": rec.access_hash},
+                        filter={"_": "channelMessagesFilterEmpty"},
+                        pts=pts,
+                        limit=100,
+                    )
+                    kind = diff.get("_")
+                    if kind == "updates.channelDifferenceEmpty":
+                        self.updates.channel_pts[channel_id] = diff["pts"]
+                        self._save_auth()
+                        return
+                    if kind == "updates.channelDifferenceTooLong":
+                        self._cache_entities(diff["users"], diff["chats"])
+                        self.updates.channel_pts[channel_id] = diff["dialog"].get("pts") or pts
+                        self._save_auth()
+                        return
                     self._cache_entities(diff["users"], diff["chats"])
-                    self.updates.channel_pts[channel_id] = diff["dialog"].get("pts") or pts
-                    return
-                self._cache_entities(diff["users"], diff["chats"])
-                for msg in diff["new_messages"]:
-                    await self._emit_message(msg, EventType.NEW_MESSAGE, is_historical=True)
-                for upd in diff["other_updates"]:
-                    await self._handle_update(upd, check_pts=False, is_historical=True)
-                pts = diff["pts"]
-                self.updates.channel_pts[channel_id] = pts
-                if diff.get("final"):
-                    return
-        except Exception as exc:  # noqa: BLE001
-            _LOG.warning("getChannelDifference(%s) failed: %s", channel_id, exc)
+                    for msg in diff["new_messages"]:
+                        await self._emit_message(msg, EventType.NEW_MESSAGE, is_historical=True)
+                    for upd in diff["other_updates"]:
+                        await self._handle_update(upd, check_pts=False, is_historical=True)
+                    pts = diff["pts"]
+                    self.updates.channel_pts[channel_id] = pts
+                    self._save_auth()
+                    if diff.get("final"):
+                        return
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("getChannelDifference(%s) failed: %s", channel_id, exc)
 
     async def _on_raw_update(self, body: bytes) -> None:
         try:
             obj = self.schema.deserialize(body)
         except Exception:  # noqa: BLE001
-            await self._queue.put(UpdateEvent(type=EventType.RAW, raw=body))
+            self._enqueue_event(UpdateEvent(type=EventType.RAW, raw=body))
             return
         if isinstance(obj, dict):
             await self._handle_updates(obj)
@@ -849,16 +932,20 @@ class NativeMTProtoAdapter:
             await self._handle_update(obj["update"], emit=emit)
         elif kind in ("updates", "updatesCombined"):
             self._cache_entities(obj.get("users", []), obj.get("chats", []))
+            gap_detected = False
             for upd in obj.get("updates", []):
-                await self._handle_update(upd, emit=emit)
+                if not await self._handle_update(upd, emit=emit):
+                    gap_detected = True
             if obj.get("seq"):
-                self.updates.seq = obj["seq"]
-            if obj.get("date"):
+                if self.updates.apply_seq(int(obj["seq"]), obj.get("seq_start")) is UpdateGapAction.GAP_DETECTED:
+                    gap_detected = True
+                    self._spawn(self.sync_updates_state())
+            if obj.get("date") and not gap_detected:
                 self.updates.date = obj["date"]
         elif kind == "updateShortSentMessage":
             self._apply_pts(obj["pts"], obj["pts_count"])
         elif emit:
-            await self._queue.put(UpdateEvent(type=EventType.RAW, raw=obj))
+            self._enqueue_event(UpdateEvent(type=EventType.RAW, raw=obj))
 
     def _apply_pts(self, pts: int, count: int, channel_id: int | None = None) -> bool:
         if channel_id is None:
@@ -880,13 +967,14 @@ class NativeMTProtoAdapter:
         check_pts: bool = True,
         emit: bool = True,
         is_historical: bool = False,
-    ) -> None:
+    ) -> bool:
         kind = upd.get("_")
         if kind in ("updateNewMessage", "updateEditMessage"):
             ok = self._apply_pts(upd["pts"], upd["pts_count"]) if check_pts else True
             if ok and emit:
                 et = EventType.NEW_MESSAGE if kind == "updateNewMessage" else EventType.EDIT_MESSAGE
                 await self._emit_message(upd["message"], et, is_historical=is_historical)
+            return ok
         elif kind in ("updateNewChannelMessage", "updateEditChannelMessage"):
             msg = upd["message"]
             peer = msg.get("peer_id") or {}
@@ -895,21 +983,23 @@ class NativeMTProtoAdapter:
             if ok and emit:
                 et = EventType.NEW_MESSAGE if kind == "updateNewChannelMessage" else EventType.EDIT_MESSAGE
                 await self._emit_message(msg, et, is_historical=is_historical)
+            return ok
         elif kind == "updateDeleteMessages":
-            if check_pts:
-                self._apply_pts(upd["pts"], upd["pts_count"])
-            if emit:
+            ok = self._apply_pts(upd["pts"], upd["pts_count"]) if check_pts else True
+            if ok and emit:
                 await self._emit_delete(0, upd["messages"], raw=upd, is_historical=is_historical)
+            return ok
         elif kind == "updateDeleteChannelMessages":
             ch_id = int(upd["channel_id"])
-            if check_pts:
-                self._apply_pts(upd["pts"], upd["pts_count"], ch_id)
-            if emit:
+            ok = self._apply_pts(upd["pts"], upd["pts_count"], ch_id) if check_pts else True
+            if ok and emit:
                 await self._emit_delete(
                     -(_CHANNEL_OFFSET + ch_id), upd["messages"], raw=upd, is_historical=is_historical
                 )
+            return ok
         elif kind == "updateChannelTooLong":
             self._spawn(self._sync_channel(int(upd["channel_id"])))
+            return False
         elif kind in ("updateBotCallbackQuery", "updateInlineBotCallbackQuery") and emit:
             raw_data = upd.get("data")
             cb_data = raw_data.decode("utf-8", errors="replace") if isinstance(raw_data, (bytes, bytearray)) else (str(raw_data) if raw_data is not None else None)
@@ -925,7 +1015,7 @@ class NativeMTProtoAdapter:
                 callback_data=cb_data,
                 raw=upd,
             )
-            await self._queue.put(UpdateEvent(type=EventType.CALLBACK_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
+            self._enqueue_event(UpdateEvent(type=EventType.CALLBACK_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
         elif kind == "updateBotInlineQuery" and emit:
             uid = int(upd.get("user_id") or 0)
             ev_msg = MessageEvent(
@@ -936,26 +1026,26 @@ class NativeMTProtoAdapter:
                 inline_query=str(upd.get("query") or ""),
                 raw=upd,
             )
-            await self._queue.put(UpdateEvent(type=EventType.INLINE_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
+            self._enqueue_event(UpdateEvent(type=EventType.INLINE_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
         elif kind == "updateBotPrecheckoutQuery" and emit:
             uid = int(upd.get("user_id") or 0)
             ev_msg = MessageEvent(id=0, chat=ChatRef(id=uid, type="private"), sender=UserRef(id=uid), raw=upd)
-            await self._queue.put(UpdateEvent(type=EventType.PRE_CHECKOUT_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
+            self._enqueue_event(UpdateEvent(type=EventType.PRE_CHECKOUT_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
         elif kind == "updateBotShippingQuery" and emit:
             uid = int(upd.get("user_id") or 0)
             ev_msg = MessageEvent(id=0, chat=ChatRef(id=uid, type="private"), sender=UserRef(id=uid), raw=upd)
-            await self._queue.put(UpdateEvent(type=EventType.SHIPPING_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
+            self._enqueue_event(UpdateEvent(type=EventType.SHIPPING_QUERY, message=ev_msg, raw=upd, is_historical=is_historical))
         elif kind == "updateBotChatInviteRequester" and emit:
             uid = int(upd.get("user_id") or 0)
             peer = upd.get("peer")
             cid = marked_id(peer) if isinstance(peer, dict) else uid
             ev_msg = MessageEvent(id=0, chat=ChatRef(id=cid), sender=UserRef(id=uid), raw=upd)
-            await self._queue.put(UpdateEvent(type=EventType.CHAT_JOIN_REQUEST, message=ev_msg, raw=upd, is_historical=is_historical))
+            self._enqueue_event(UpdateEvent(type=EventType.CHAT_JOIN_REQUEST, message=ev_msg, raw=upd, is_historical=is_historical))
         elif kind == "updateMessageReactions" and emit:
             peer = upd.get("peer")
             cid = marked_id(peer) if isinstance(peer, dict) else 0
             ev_msg = MessageEvent(id=int(upd.get("msg_id") or 0), chat=ChatRef(id=cid), sender=None, raw=upd)
-            await self._queue.put(UpdateEvent(type=EventType.MESSAGE_REACTION, message=ev_msg, raw=upd, is_historical=is_historical))
+            self._enqueue_event(UpdateEvent(type=EventType.MESSAGE_REACTION, message=ev_msg, raw=upd, is_historical=is_historical))
         elif kind in ("updateChatParticipant", "updateChannelParticipant") and emit:
             if kind == "updateChannelParticipant":
                 cid = -(_CHANNEL_OFFSET + int(upd.get("channel_id") or 0))
@@ -963,9 +1053,10 @@ class NativeMTProtoAdapter:
                 cid = -int(upd.get("chat_id") or 0)
             uid = int(upd.get("user_id") or 0)
             ev_msg = MessageEvent(id=0, chat=ChatRef(id=cid), sender=UserRef(id=uid) if uid else None, raw=upd)
-            await self._queue.put(UpdateEvent(type=EventType.CHAT_MEMBER, message=ev_msg, raw=upd, is_historical=is_historical))
+            self._enqueue_event(UpdateEvent(type=EventType.CHAT_MEMBER, message=ev_msg, raw=upd, is_historical=is_historical))
         elif emit:
-            await self._queue.put(UpdateEvent(type=EventType.RAW, raw=upd, is_historical=is_historical))
+            self._enqueue_event(UpdateEvent(type=EventType.RAW, raw=upd, is_historical=is_historical))
+        return True
 
     async def _emit_delete(
         self,
@@ -984,7 +1075,7 @@ class NativeMTProtoAdapter:
                 deleted_ids=del_list,
                 raw=raw,
             )
-            await self._queue.put(
+            self._enqueue_event(
                 UpdateEvent(
                     type=EventType.DELETE_MESSAGE,
                     message=ev,
@@ -998,7 +1089,7 @@ class NativeMTProtoAdapter:
     ) -> None:
         ev = self._to_message_event(msg)
         if ev is not None:
-            await self._queue.put(
+            self._enqueue_event(
                 UpdateEvent(type=et, message=ev, raw=msg, is_historical=is_historical)
             )
 
@@ -1040,7 +1131,7 @@ class NativeMTProtoAdapter:
                     reply_to_sender_id = marked_id(rf_peer)
         media = msg.get("media")
         media_ref = self._media_ref(media) if media else None
-        if media_ref is not None:
+        if media_ref is not None and isinstance(media, dict):
             self._remember_media(chat_id, int(msg["id"]), media)
         thread_id = reply_to.get("reply_to_top_id")
         if thread_id is None and reply_to.get("forum_topic"):
@@ -1060,13 +1151,19 @@ class NativeMTProtoAdapter:
         )
 
     # ------------------------------------------------------------- peer cache
+    def _remember_chat_info(self, chat_id: int, ctype: str, title: str | None) -> None:
+        self._chat_info[chat_id] = (ctype, title)
+        self._chat_info.move_to_end(chat_id)
+        while len(self._chat_info) > _CHAT_INFO_CACHE_SIZE:
+            self._chat_info.popitem(last=False)
+
     def _cache_entities(self, users: list[dict[str, Any]], chats: list[dict[str, Any]]) -> None:
         for u in users:
             if u.get("_") != "user":
                 continue
             uid = int(u["id"])
             name = " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x) or None
-            self._chat_info[uid] = ("private", name)
+            self._remember_chat_info(uid, "private", name)
             ahash = u.get("access_hash")
             if ahash is not None and not u.get("min"):
                 self.peers.put("user", uid, ahash, u.get("username"))
@@ -1074,12 +1171,12 @@ class NativeMTProtoAdapter:
             kind = c.get("_")
             if kind in ("chat", "chatForbidden"):
                 cid = int(c["id"])
-                self._chat_info[-cid] = ("group", c.get("title"))
+                self._remember_chat_info(-cid, "group", c.get("title"))
                 self.peers.put("chat", cid, 0)
             elif kind in ("channel", "channelForbidden"):
                 cid = int(c["id"])
                 ctype = "channel" if c.get("broadcast") else "supergroup"
-                self._chat_info[-(_CHANNEL_OFFSET + cid)] = (ctype, c.get("title"))
+                self._remember_chat_info(-(_CHANNEL_OFFSET + cid), ctype, c.get("title"))
                 ahash = c.get("access_hash")
                 if ahash is not None and not c.get("min"):
                     self.peers.put("channel", cid, ahash, c.get("username"))
@@ -1287,7 +1384,10 @@ class NativeMTProtoAdapter:
         elif style_val == "success":
             st["bg_success"] = True
         if icon_id is not None:
-            st["icon"] = int(icon_id)
+            try:
+                st["icon"] = int(icon_id)
+            except (TypeError, ValueError):
+                pass
         return st
 
     @classmethod
@@ -1904,7 +2004,10 @@ class NativeMTProtoAdapter:
             except Exception:  # noqa: BLE001
                 pass
             self._file_senders.pop(dc_id, None)
-        host, port = TELEGRAM_DCS[dc_id]
+        dc_addr = TELEGRAM_DCS.get(dc_id)
+        if dc_addr is None:
+            raise AdapterError(f"Unknown Telegram DC id: {dc_id}")
+        host, port = dc_addr
         sender = self._make_sender(MTProtoSessionState(dc_id=dc_id, host=host, port=port), main=False)
         await sender.connect()
         for _attempt in range(5):
@@ -1924,6 +2027,27 @@ class NativeMTProtoAdapter:
         )
         self._file_senders[dc_id] = sender
         return sender
+
+    async def _cdn_sender(self, dc_id: int) -> MTProtoSender:
+        lock = self._cdn_sender_locks.setdefault(dc_id, asyncio.Lock())
+        async with lock:
+            sender = self._cdn_senders.get(dc_id)
+            if sender is not None and sender.is_connected:
+                return sender
+            if sender is not None:
+                try:
+                    await sender.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._cdn_senders.pop(dc_id, None)
+            dc_addr = TELEGRAM_DCS.get(dc_id)
+            if dc_addr is None:
+                raise AdapterError(f"Unknown Telegram CDN DC id: {dc_id}")
+            host, port = dc_addr
+            sender = self._make_sender(MTProtoSessionState(dc_id=dc_id, host=host, port=port), main=False)
+            await sender.connect()
+            self._cdn_senders[dc_id] = sender
+            return sender
 
     async def download_media(
         self,
@@ -1945,6 +2069,7 @@ class NativeMTProtoAdapter:
         loc, dc_id, total = self._file_location(media)
         sender = await self._file_sender(dc_id)
         cdn_state: dict[str, Any] = {}
+        cdn_lock = asyncio.Lock()
 
         async def _get_part(offset: int, limit: int) -> bytes:
             nonlocal sender
@@ -1966,17 +2091,45 @@ class NativeMTProtoAdapter:
                     ct: bytes = cdn_res["bytes"]
                     if not ct:
                         return b""
-                    iv_int = int.from_bytes(cdn_state["iv"], "big") + (offset // 16)
+                    iv_int = (int.from_bytes(cdn_state["iv"], "big") + (offset // 16)) & ((1 << 128) - 1)
                     ctr_iv = iv_int.to_bytes(16, "big")
                     from shirdal.mtproto.crypto import _shircrypt  # type: ignore[attr-defined]
                     if _shircrypt is not None and hasattr(_shircrypt, "ctr256_crypt"):
-                        return bytes(_shircrypt.ctr256_crypt(ct, cdn_state["key"], ctr_iv))
-                    try:
-                        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-                        dec = Cipher(algorithms.AES(cdn_state["key"]), modes.CTR(ctr_iv)).decryptor()
-                        return dec.update(ct) + dec.finalize()
-                    except ImportError as exc:
-                        raise AdapterError("CDN decryption requires shircrypt or cryptography.") from exc
+                        chunk = bytes(_shircrypt.ctr256_crypt(ct, cdn_state["key"], ctr_iv))
+                    else:
+                        try:
+                            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                            dec = Cipher(algorithms.AES(cdn_state["key"]), modes.CTR(ctr_iv)).decryptor()
+                            chunk = dec.update(ct) + dec.finalize()
+                        except ImportError as exc:
+                            raise AdapterError("CDN decryption requires shircrypt or cryptography.") from exc
+                    # Verify CDN file hashes (SHA-256 per sub-slice of length h_limit)
+                    hashes_map: dict[int, tuple[int, bytes]] = cdn_state.setdefault("hashes", {})
+                    slice_off = 0
+                    while slice_off < len(chunk):
+                        abs_off = offset + slice_off
+                        if abs_off not in hashes_map:
+                            fetched_hashes = await self.call(
+                                "upload.getCdnFileHashes",
+                                file_token=cdn_state["token"],
+                                offset=abs_off,
+                            )
+                            if isinstance(fetched_hashes, list):
+                                for fh in fetched_hashes:
+                                    if isinstance(fh, dict) and "offset" in fh and "limit" in fh and "hash" in fh:
+                                        hashes_map[int(fh["offset"])] = (int(fh["limit"]), bytes(fh["hash"]))
+                        hash_entry = hashes_map.get(abs_off)
+                        if hash_entry is None:
+                            raise AdapterError(f"Missing CDN hash entry at offset {abs_off}")
+                        h_limit, expected_hash = hash_entry
+                        if h_limit <= 0:
+                            raise AdapterError(f"Invalid CDN hash limit {h_limit} at offset {abs_off}")
+                        piece = chunk[slice_off : slice_off + h_limit]
+                        actual_hash = hashlib.sha256(piece).digest()
+                        if actual_hash != expected_hash:
+                            raise AdapterError(f"CDN hash mismatch at offset {abs_off}")
+                        slice_off += len(piece)
+                    return chunk
 
                 payload = self.schema.serialize(
                     "upload.getFile", {"location": loc, "offset": offset, "limit": limit}
@@ -1994,10 +2147,17 @@ class NativeMTProtoAdapter:
                     raise
                 res = self.schema.deserialize(raw, "upload.File")
                 if res.get("_") == "upload.fileCdnRedirect":
-                    cdn_state["sender"] = await self._file_sender(int(res["dc_id"]))
-                    cdn_state["token"] = res["file_token"]
-                    cdn_state["key"] = res["encryption_key"]
-                    cdn_state["iv"] = res["encryption_iv"]
+                    async with cdn_lock:
+                        if not cdn_state:
+                            cdn_state["sender"] = await self._cdn_sender(int(res["dc_id"]))
+                            cdn_state["token"] = res["file_token"]
+                            cdn_state["key"] = res["encryption_key"]
+                            cdn_state["iv"] = res["encryption_iv"]
+                            cdn_state["hashes"] = {
+                                int(fh["offset"]): (int(fh["limit"]), bytes(fh["hash"]))
+                                for fh in (res.get("file_hashes") or [])
+                                if isinstance(fh, dict) and "offset" in fh and "limit" in fh and "hash" in fh
+                            }
                     continue
                 return bytes(res["bytes"])
 
@@ -2005,7 +2165,11 @@ class NativeMTProtoAdapter:
             dest_path = Path(destination)
             if dest_path.is_dir():
                 ref = self._media_ref(media)
-                dest_path = dest_path / ((ref.file_name if ref and ref.file_name else None) or f"{message.chat.id}_{message.id}")
+                raw_name = ref.file_name if ref and ref.file_name else None
+                safe_name = Path(raw_name).name if raw_name else ""
+                if safe_name in ("", ".", ".."):
+                    safe_name = f"{message.chat.id}_{message.id}"
+                dest_path = dest_path / safe_name
             return await self.files.download_file(
                 dest_path,
                 _get_part,

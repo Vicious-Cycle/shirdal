@@ -52,6 +52,8 @@ def compute_check(account_password: dict[str, Any], password: str) -> dict[str, 
     g: int = int(algo["g"])
     p_bytes: bytes = algo["p"]
     p = int.from_bytes(p_bytes, "big")
+    if p <= 2 or not (1 < g < p):
+        raise MTProtoCryptoError("Invalid SRP group parameters (p/g).")
     B = int.from_bytes(srp_b, "big")
     if not 0 < B < p:
         raise MTProtoCryptoError("Invalid srp_B")
@@ -71,6 +73,8 @@ def compute_check(account_password: dict[str, Any], password: str) -> dict[str, 
 
     k_v = (k * g_x) % p
     t = (B - k_v) % p
+    if t == 0:
+        raise MTProtoCryptoError("Invalid SRP ephemeral value (t == 0).")
     s_a = pow(t, a + u * x, p)
     k_a = _h(_pad(s_a))
     m1 = _h(

@@ -82,7 +82,10 @@ class TestAdaptiveRuntime(unittest.TestCase):
 
 from shirdal.engine.context import Context
 from shirdal.mtproto.tl_codec import native_tl_reader, native_tl_writer
-from tests.test_phase40_botapi_10_5_complete import _RecordingBotAPIAdapter
+try:
+    from tests.test_phase40_botapi_10_5_complete import _RecordingBotAPIAdapter
+except ModuleNotFoundError:
+    from test_phase40_botapi_10_5_complete import _RecordingBotAPIAdapter
 
 
 class TestRemainingShortcutsAndCodec(unittest.TestCase):

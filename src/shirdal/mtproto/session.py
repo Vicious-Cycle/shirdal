@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import os
@@ -27,6 +28,17 @@ RPC_ERROR_ID = 0x2144CA19
 
 
 _SESSION_MAGIC = b"SK1"
+
+
+def _resolve_session_secret(secret: str | bytes | None) -> str | bytes | None:
+    if secret is not None:
+        if (isinstance(secret, str) and secret == "") or (isinstance(secret, bytes) and secret == b""):
+            raise ValueError("Session secret must not be empty.")
+        return secret
+    env_sec = os.environ.get("SHIRDAL_SESSION_SECRET")
+    if env_sec == "":
+        raise ValueError("SHIRDAL_SESSION_SECRET must not be empty.")
+    return env_sec
 
 
 def _derive_session_keys(secret: str | bytes) -> tuple[bytes, bytes]:
@@ -93,7 +105,7 @@ class MTProtoSessionState:
     port: int = 443
     auth_key: AuthKey | None = None
     server_salt: int = 0
-    layer: int = 234
+    layer: int = 237
     session_id: int = field(default_factory=lambda: struct.unpack("<Q", os.urandom(8))[0])
     time_offset: int = 0
     _last_msg_id: int = 0
@@ -128,7 +140,12 @@ class MTProtoSessionState:
     def save_sqlite(self, db_path: str | Path, *, secret: str | bytes | None = None) -> None:
         p = Path(db_path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(p) as conn:
+        sec = _resolve_session_secret(secret)
+        with contextlib.suppress(OSError, NotImplementedError):
+            fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+        secure_file(p)
+        with contextlib.closing(sqlite3.connect(p)) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS mtproto_session (
@@ -160,7 +177,7 @@ class MTProtoSessionState:
                     self.port,
                     (
                         _seal_auth_key(self.auth_key.key, sec)
-                        if (self.auth_key and (sec := (secret if secret is not None else os.environ.get('SHIRDAL_SESSION_SECRET'))))
+                        if (self.auth_key and sec is not None)
                         else (self.auth_key.key if self.auth_key else None)
                     ),
                     self.server_salt,
@@ -169,20 +186,25 @@ class MTProtoSessionState:
             )
             conn.commit()
         secure_file(p)
+        for suffix in ("-wal", "-shm"):
+            secure_file(f"{p}{suffix}")
 
     @classmethod
     def load_sqlite(cls, db_path: str | Path, *, secret: str | bytes | None = None) -> MTProtoSessionState | None:
         p = Path(db_path)
         if not p.exists():
             return None
-        with sqlite3.connect(p) as conn:
-            row = conn.execute(
-                "SELECT dc_id, host, port, auth_key, server_salt, layer FROM mtproto_session WHERE id = 1"
-            ).fetchone()
+        with contextlib.closing(sqlite3.connect(p)) as conn, conn:
+            try:
+                row = conn.execute(
+                    "SELECT dc_id, host, port, auth_key, server_salt, layer FROM mtproto_session WHERE id = 1"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None
         if row is None:
             return None
         dc_id, host, port, key_blob, server_salt, layer = row
-        sec = secret if secret is not None else os.environ.get('SHIRDAL_SESSION_SECRET')
+        sec = _resolve_session_secret(secret)
         auth_key = AuthKey(_open_auth_key(bytes(key_blob), sec)) if key_blob is not None else None
         return cls(
             dc_id=int(dc_id),
@@ -238,6 +260,17 @@ class MTProtoWire:
         )
         return msg_id, pkt
 
+    def record_seen_msg_id(self, msg_id: int) -> bool:
+        """Record a server msg_id for anti-replay. Returns False if it was already seen."""
+        if msg_id in self._seen_set:
+            return False
+        if len(self._seen_order) == self._seen_order.maxlen:
+            evicted = self._seen_order.popleft()
+            self._seen_set.discard(evicted)
+        self._seen_order.append(msg_id)
+        self._seen_set.add(msg_id)
+        return True
+
     def unpack_encrypted(self, packet: bytes, *, from_client: bool = False) -> tuple[int, int, bytes]:
         if self.state.auth_key is None:
             raise MTProtoCryptoError("Cannot decrypt packet without AuthKey.")
@@ -249,13 +282,8 @@ class MTProtoWire:
         if self.anti_replay and not from_client:
             if self.strict_parity and (msg_id & 3) not in (1, 3):
                 raise MTProtoCryptoError(f"Invalid server msg_id parity: {msg_id}")
-            if msg_id in self._seen_set:
+            if not self.record_seen_msg_id(msg_id):
                 raise MTProtoCryptoError(f"Replay detected: duplicate server msg_id {msg_id}")
-            if len(self._seen_order) == self._seen_order.maxlen:
-                evicted = self._seen_order.popleft()
-                self._seen_set.discard(evicted)
-            self._seen_order.append(msg_id)
-            self._seen_set.add(msg_id)
         if len(body) >= 4 and struct.unpack_from("<I", body, 0)[0] == GZIP_PACKED_ID:
             body = unpack_gzip(TLReader(body))
         return msg_id, seq_no, body

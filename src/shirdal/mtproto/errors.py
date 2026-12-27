@@ -56,7 +56,7 @@ class PeerFloodError(MTProtoRPCError):
     """Raised when Telegram flags outbound messaging as peer flood."""
 
 
-_FLOOD_RE = re.compile(r"^(?:FLOOD_WAIT|SLOWMODE_WAIT)_(\d+)$")
+_FLOOD_RE = re.compile(r"^(?:FLOOD_WAIT|SLOWMODE_WAIT|FLOOD_PREMIUM_WAIT)_(\d+)$")
 _MIGRATE_RE = re.compile(r"^(PHONE|USER|NETWORK|FILE)_MIGRATE_(\d+)$")
 
 

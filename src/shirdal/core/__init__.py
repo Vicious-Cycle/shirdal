@@ -38,6 +38,7 @@ from shirdal.core.botapi_adapter import (
     rich_table,
     rich_thinking,
 )
+from shirdal.core.hybrid_adapter import HybridAdapter
 from shirdal.core.hydrogram_adapter import HydrogramAdapter
 from shirdal.core.mock_adapter import MockAdapter
 from shirdal.core.native_mtproto_adapter import NativeMTProtoAdapter
@@ -81,5 +82,6 @@ __all__ = [
     "rich_paragraph",
     "rich_table",
     "rich_thinking",
+    "HybridAdapter",
     "HydrogramAdapter",
 ]

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import time
-from collections import defaultdict
+import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,9 +47,10 @@ class AntiFloodAdapter:
         self.config = config or AntiFloodConfig()
         self.stats = FloodStats()
         self._semaphore = asyncio.Semaphore(self.config.max_concurrent)
-        self._chat_locks: dict[int | str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._chat_locks: weakref.WeakValueDictionary[int | str, asyncio.Lock] = weakref.WeakValueDictionary()
 
         self._last_chat_call: dict[int | str, float] = {}
+        self._next_sweep_at: float = 0.0
         self._global_cooldown_until: float = 0.0
 
     @property
@@ -58,8 +61,13 @@ class AntiFloodAdapter:
         attr = getattr(self.inner, name)
         if not callable(attr):
             return attr
-        import inspect
-        if not inspect.iscoroutinefunction(attr):
+        target = attr
+        while isinstance(target, functools.partial):
+            target = target.func
+        is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
+            getattr(target, "__call__", None)
+        )
+        if not is_async:
             return attr
 
         async def _guarded(*args: Any, **kwargs: Any) -> Any:
@@ -103,21 +111,25 @@ class AntiFloodAdapter:
                 await asyncio.sleep(delay)
         now_ts = time.monotonic()
         self._last_chat_call[chat_id] = now_ts
-        if len(self._last_chat_call) > 2000:
-            cutoff = now_ts - max(60.0, self.config.per_chat_interval * 20)
+        if len(self._last_chat_call) > 2000 and now_ts >= self._next_sweep_at:
+            sweep_interval = max(60.0, self.config.per_chat_interval * 20)
+            cutoff = now_ts - sweep_interval
             stale = [k for k, ts in self._last_chat_call.items() if ts < cutoff and k != chat_id]
-            for k in stale[:500]:
+            for k in stale:
                 self._last_chat_call.pop(k, None)
-                lk = self._chat_locks.get(k)
-                if lk is not None and not lk.locked():
-                    self._chat_locks.pop(k, None)
+            self._next_sweep_at = now_ts + sweep_interval
 
     async def _execute(
         self,
         chat_id: int | str | None,
         call: Callable[[], Awaitable[T]],
     ) -> T:
-        lock = self._chat_locks[chat_id] if chat_id is not None else None
+        lock: asyncio.Lock | None = None
+        if chat_id is not None:
+            lock = self._chat_locks.get(chat_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._chat_locks[chat_id] = lock
 
         for attempt in range(self.config.max_retries + 1):
             wait_after = 0.0
@@ -358,57 +370,4 @@ class AntiFloodAdapter:
         )
 
 
-class AdaptiveRateLimiter:
-    """Adaptive token-pacing limiter that backs off on FLOOD_WAIT and recovers on successes."""
-
-    def __init__(
-        self,
-        *,
-        base_interval: float = 0.0,
-        min_interval: float = 0.0,
-        max_interval: float = 5.0,
-        backoff_factor: float = 2.0,
-        recovery_factor: float = 0.9,
-        success_threshold: int = 10,
-    ) -> None:
-        self.base_interval = max(0.0, float(base_interval))
-        self.min_interval = max(0.0, float(min_interval))
-        self.max_interval = max(self.min_interval, float(max_interval))
-        self.backoff_factor = max(1.1, float(backoff_factor))
-        self.recovery_factor = min(0.99, max(0.1, float(recovery_factor)))
-        self.success_threshold = max(1, int(success_threshold))
-
-        self.current_interval = self.base_interval
-        self._success_streak = 0
-        self._last_sent_at = 0.0
-        self._blocked_until = 0.0
-        self._lock = asyncio.Lock()
-
-    async def acquire(self) -> None:
-        async with self._lock:
-            now = time.monotonic()
-            wait_for = max(0.0, self._blocked_until - now)
-            if self.current_interval > 0.0 and self._last_sent_at > 0.0:
-                since_last = now - self._last_sent_at
-                wait_for = max(wait_for, self.current_interval - since_last)
-            if wait_for > 0.0:
-                await asyncio.sleep(wait_for)
-            self._last_sent_at = time.monotonic()
-
-    def record_flood_wait(self, wait_seconds: float) -> float:
-        self._success_streak = 0
-        now = time.monotonic()
-        self._blocked_until = max(self._blocked_until, now + max(0.0, float(wait_seconds)))
-        if self.current_interval <= 0.0:
-            self.current_interval = min(self.max_interval, max(0.05, float(wait_seconds) * 0.05))
-        else:
-            self.current_interval = min(self.max_interval, self.current_interval * self.backoff_factor)
-        return self.current_interval
-
-    def record_success(self) -> None:
-        self._success_streak += 1
-        if self._success_streak >= self.success_threshold:
-            self._success_streak = 0
-            if self.current_interval > self.min_interval:
-                nxt = self.current_interval * self.recovery_factor
-                self.current_interval = self.min_interval if nxt < max(self.min_interval, 1e-4) else nxt
+from shirdal.mtproto.sender import AdaptiveRateLimiter as AdaptiveRateLimiter

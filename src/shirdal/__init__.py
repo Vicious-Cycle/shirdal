@@ -78,9 +78,37 @@ if TYPE_CHECKING:
         state,
         text,
     )
+    from shirdal.engine.ai import (
+        AdaptiveStreamRenderer,
+        AgentResponse,
+        AgentRunner,
+        ConversationMemory,
+        ToolCall,
+        ToolDef,
+        ToolRegistry,
+    )
+    from shirdal.engine.di import Depends
     from shirdal.engine.fsm import ANY_STATE, FSMStrategy
     from shirdal.engine.magic import F, MagicFilter
+    from shirdal.engine.policies import Translator, policy, rate_limit, require_role
     from shirdal.engine.router import Router
+    from shirdal.engine.ui import (
+        Btn,
+        LinkBtn,
+        LiveView,
+        LiveViewManager,
+        Paginator,
+        Row,
+        Screen,
+    )
+    from shirdal.engine.workflow import (
+        MemoryWorkflowStore,
+        RedisWorkflowStore,
+        SQLiteWorkflowStore,
+        WorkflowContext,
+        WorkflowEngine,
+        WorkflowRun,
+    )
     from shirdal.guard import (
         AntiFloodAdapter,
         AntiFloodConfig,
@@ -88,6 +116,7 @@ if TYPE_CHECKING:
         Middleware,
         NextHandler,
     )
+    from shirdal.mtproto.sender import AdaptiveRateLimiter, Priority
     from shirdal.multi import MultiBot
     from shirdal.plugins import PluginLoadResult, PluginManager
     from shirdal.storage import (
@@ -97,7 +126,9 @@ if TYPE_CHECKING:
         RedisStorage,
         SecretBox,
         SQLiteStorage,
+        YasinQLStorage,
     )
+    from shirdal.studio import ShirdalStudio
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Shirdal": ("shirdal.client", "Shirdal"),
@@ -182,6 +213,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SQLiteStorage": ("shirdal.storage", "SQLiteStorage"),
     "RedisStorage": ("shirdal.storage", "RedisStorage"),
     "MySQLStorage": ("shirdal.storage", "MySQLStorage"),
+    "YasinQLStorage": ("shirdal.storage", "YasinQLStorage"),
     "EncryptedStorage": ("shirdal.storage", "EncryptedStorage"),
     "SecretBox": ("shirdal.storage", "SecretBox"),
     "CachedChat": ("shirdal.storage", "CachedChat"),

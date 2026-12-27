@@ -125,6 +125,19 @@ class TelethonAdapter:
         return self._connected and self._client.is_connected()
 
     async def connect(self) -> None:
+        pending: list[UpdateEvent] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None:
+                pending.append(item)
+        for item in pending:
+            try:
+                self._queue.put_nowait(item)
+            except asyncio.QueueFull:
+                break
         if self._bot_token is not None:
             await self._client.start(bot_token=self._bot_token)
         else:
@@ -133,7 +146,17 @@ class TelethonAdapter:
 
     async def disconnect(self) -> None:
         self._connected = False
-        await self._queue.put(None)
+        try:
+            self._queue.put_nowait(None)
+        except asyncio.QueueFull:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
         await self._client.disconnect()
 
     def _map_error(self, exc: Exception) -> AdapterError:
@@ -349,7 +372,6 @@ class TelethonAdapter:
         performer: str | None = None,
         **kwargs: Any,
     ) -> MessageEvent:
-        del media_type, duration, width, height, title, performer
         try:
             send_kw: dict[str, Any] = {
                 "caption": caption,
@@ -362,6 +384,43 @@ class TelethonAdapter:
                 send_kw["thumb"] = thumbnail
             if supports_streaming is not None:
                 send_kw["supports_streaming"] = supports_streaming
+
+            mtype = (media_type or "").lower()
+            if mtype == "document":
+                send_kw.setdefault("force_document", True)
+
+            attrs: list[Any] = list(send_kw.pop("attributes", None) or [])
+            if mtype == "video" or (not mtype and any(v is not None for v in (width, height))):
+                if any(v is not None for v in (duration, width, height, supports_streaming)):
+                    try:
+                        from telethon.tl import types  # type: ignore[import-not-found]
+                        attrs.append(
+                            types.DocumentAttributeVideo(
+                                duration=duration or 0,
+                                w=width or 0,
+                                h=height or 0,
+                                supports_streaming=bool(supports_streaming),
+                            )
+                        )
+                    except (ImportError, AttributeError):
+                        pass
+            elif mtype in ("audio", "voice") or (not mtype and any(v is not None for v in (title, performer))):
+                if any(v is not None for v in (duration, title, performer)) or mtype == "voice":
+                    try:
+                        from telethon.tl import types  # type: ignore[import-not-found]
+                        attrs.append(
+                            types.DocumentAttributeAudio(
+                                duration=duration or 0,
+                                voice=(mtype == "voice"),
+                                title=title,
+                                performer=performer,
+                            )
+                        )
+                    except (ImportError, AttributeError):
+                        pass
+            if attrs:
+                send_kw["attributes"] = attrs
+
             sent = await self._client.send_file(
                 chat_id,
                 media,
@@ -403,18 +462,26 @@ class TelethonAdapter:
         thumbnail: bool = False,
         **kwargs: Any,
     ) -> Path | bytes:
-        del thumbnail, kwargs
         try:
             target = message.raw if message.raw is not None else message.id
+            dl_kw: dict[str, Any] = {"progress_callback": progress, **kwargs}
+            if thumbnail:
+                dl_kw["thumb"] = -1
             if destination is not None:
                 out = await self._client.download_media(
-                    target, file=str(destination), progress_callback=progress
+                    target, file=str(destination), **dl_kw
                 )
+                if out is None:
+                    raise AdapterError("Message has no downloadable media")
                 return Path(out)
             buf = await self._client.download_media(
-                target, file=bytes, progress_callback=progress
+                target, file=bytes, **dl_kw
             )
+            if buf is None:
+                raise AdapterError("Message has no downloadable media")
             return buf if isinstance(buf, (bytes, bytearray)) else bytes(buf)
+        except AdapterError:
+            raise
         except Exception as exc:
             raise self._map_error(exc) from exc
 
@@ -444,7 +511,7 @@ class TelethonAdapter:
         try:
             from telethon.tl import functions, types  # type: ignore[import-not-found]
 
-            action_map = {
+            action_map: dict[str, Any] = {
                 ChatAction.TYPING: types.SendMessageTypingAction(),
                 ChatAction.UPLOAD_PHOTO: types.SendMessageUploadPhotoAction(progress=0),
                 ChatAction.UPLOAD_VIDEO: types.SendMessageUploadVideoAction(progress=0),

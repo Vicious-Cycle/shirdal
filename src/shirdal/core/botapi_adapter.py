@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
+import hmac
 import html
 import http.client
 import logging
 import queue
 import json
 import mimetypes
+import re
 import ssl
 import uuid
 from collections.abc import Sequence
@@ -16,7 +18,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from shirdal.core.adapter import AdapterError, FloodWaitError
 
@@ -456,6 +458,7 @@ class BotAPIAdapter:
                 "edited_business_message",
                 "deleted_business_messages",
                 "purchased_paid_media",
+                "guest_message",
                 "managed_bot",
                 "widget_query",
                 "shared_widget_query",
@@ -471,15 +474,16 @@ class BotAPIAdapter:
             (_aiohttp is not None) if http_backend == "auto" else (http_backend == "aiohttp" and _aiohttp is not None)
         )
         self._aiohttp_session: Any = None
+        self._aiohttp_lock: asyncio.Lock | None = None
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=max(self._pool_size, 4),
             thread_name_prefix="shirdal-http",
         )
+        self._executor_shutdown = False
 
         self._conn_pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(
             maxsize=self._pool_size
         )
-        self._pool_lock: asyncio.Lock | None = None
         self._poll_conn: http.client.HTTPConnection | None = None
 
         self._queue: asyncio.Queue[UpdateEvent | None] = asyncio.Queue(maxsize=auto_prof.webhook_queue_size)
@@ -505,6 +509,35 @@ class BotAPIAdapter:
             )
         return http.client.HTTPConnection(self._host, self._port, timeout=timeout)
 
+    def _scrub_token(self, text: str) -> str:
+        if self.bot_token and self.bot_token in text:
+            return text.replace(self.bot_token, "<REDACTED>")
+        return text
+
+    @staticmethod
+    def _escape_disposition_value(value: str) -> str:
+        return value.replace("\r", "").replace("\n", "").replace("\\", "\\\\").replace('"', '\\"')
+
+    def _parse_response(self, method: str, status: int, data: Any) -> Any:
+        if not isinstance(data, dict):
+            raise AdapterError(
+                f"Telegram Bot API returned unexpected payload ({method}): {type(data).__name__}",
+                error_code=status or None,
+            )
+        if not data.get("ok", False):
+            params = data.get("parameters") or {}
+            retry_after = params.get("retry_after")
+            raw_desc = data.get("description")
+            desc = self._scrub_token(str(raw_desc)) if raw_desc is not None else None
+            if status == 429 or retry_after is not None:
+                raise FloodWaitError(float(retry_after or 1), desc)
+            err_code = int(data.get("error_code") or status or 0) or None
+            raise AdapterError(
+                f"Telegram Bot API error ({method}): {desc if desc is not None else status}",
+                error_code=err_code,
+            )
+        return data.get("result")
+
     def _request_sync(
         self,
         method: str,
@@ -528,9 +561,13 @@ class BotAPIAdapter:
 
         conn = dedicated_conn
         borrowed = False
+        is_poll_conn = dedicated_conn is not None and dedicated_conn is self._poll_conn
         if conn is None:
             try:
                 conn = self._conn_pool.get_nowait()
+                conn.timeout = timeout
+                if getattr(conn, "sock", None) is not None:
+                    conn.sock.settimeout(timeout)
             except queue.Empty:
                 conn = self._new_connection(timeout)
             borrowed = True
@@ -550,16 +587,38 @@ class BotAPIAdapter:
                     resp = conn.getresponse()
                     raw = resp.read()
                     status = resp.status
+                    resp_conn_hdr = ""
+                    if hasattr(resp, "getheader"):
+                        resp_conn_hdr = (resp.getheader("Connection") or "").lower()
+                    conn_ok = (not getattr(resp, "will_close", False)) and (resp_conn_hdr != "close")
                     break
+                except AttributeError:
+                    if self._connected:
+                        raise
+                    raise AdapterError(
+                        f"Bot API request cancelled ({method}): connection closed"
+                    ) from None
                 except (http.client.HTTPException, OSError):
                     conn.close()
                     if attempt + 1 >= max_attempts:
                         raise
                     conn = self._new_connection(timeout)
-            data = _json_loads(raw)
-            conn_ok = True
+                    if is_poll_conn:
+                        self._poll_conn = conn
+            try:
+                data = _json_loads(raw)
+            except ValueError as exc:
+                conn_ok = False
+                if status == 429:
+                    raise FloodWaitError(1.0, f"Telegram Bot API rate limit ({method})") from None
+                raise AdapterError(
+                    f"Bot API request failed ({method}): {self._scrub_token(str(exc))}"
+                ) from None
         except (http.client.HTTPException, OSError, ValueError) as exc:
-            raise AdapterError(f"Bot API request failed ({method}): {exc}") from exc
+            conn_ok = False
+            raise AdapterError(
+                f"Bot API request failed ({method}): {self._scrub_token(str(exc))}"
+            ) from None
         finally:
             if borrowed:
                 if conn_ok:
@@ -569,18 +628,12 @@ class BotAPIAdapter:
                         conn.close()
                 else:
                     conn.close()
+            elif not conn_ok:
+                conn.close()
+                if is_poll_conn and self._poll_conn is conn:
+                    self._poll_conn = None
 
-        if not data.get("ok", False):
-            params = data.get("parameters") or {}
-            retry_after = params.get("retry_after")
-            if status == 429 or retry_after is not None:
-                raise FloodWaitError(float(retry_after or 1), data.get("description"))
-            err_code = int(data.get("error_code") or status or 0) or None
-            raise AdapterError(
-                f"Telegram Bot API error ({method}): {data.get('description', status)}",
-                error_code=err_code,
-            )
-        return data.get("result")
+        return self._parse_response(method, status, data)
 
     @staticmethod
     def _encode_multipart(
@@ -593,32 +646,35 @@ class BotAPIAdapter:
         for key, value in fields.items():
             if value is None:
                 continue
-            val_str = (
-                _json_dumps(value).decode("utf-8")
-                if isinstance(value, (dict, list))
-                else str(value)
-            )
+            if isinstance(value, bool):
+                val_str = "true" if value else "false"
+            elif isinstance(value, (dict, list)):
+                val_str = _json_dumps(value).decode("utf-8")
+            else:
+                val_str = str(value)
             chunks.append(
                 b"--"
                 + b
                 + b'\r\nContent-Disposition: form-data; name="'
-                + key.encode("utf-8")
+                + BotAPIAdapter._escape_disposition_value(key).encode("utf-8")
                 + b'"\r\n\r\n'
                 + val_str.encode("utf-8")
                 + b"\r\n"
             )
         for field_name, (filename, content, mime) in files.items():
+            raw_content = content.read_bytes() if isinstance(content, Path) else content
+            safe_mime = mime.replace("\r", "").replace("\n", "")
             chunks.append(
                 b"--"
                 + b
                 + b'\r\nContent-Disposition: form-data; name="'
-                + field_name.encode("utf-8")
+                + BotAPIAdapter._escape_disposition_value(field_name).encode("utf-8")
                 + b'"; filename="'
-                + filename.encode("utf-8")
+                + BotAPIAdapter._escape_disposition_value(filename).encode("utf-8")
                 + b'"\r\nContent-Type: '
-                + mime.encode("ascii")
+                + safe_mime.encode("latin-1", errors="replace")
                 + b"\r\n\r\n"
-                + content
+                + raw_content
                 + b"\r\n"
             )
         chunks.append(b"--" + b + b"--\r\n")
@@ -640,16 +696,17 @@ class BotAPIAdapter:
         for key, value in fields.items():
             if value is None:
                 continue
-            val_str = (
-                _json_dumps(value).decode("utf-8")
-                if isinstance(value, (dict, list))
-                else str(value)
-            )
+            if isinstance(value, bool):
+                val_str = "true" if value else "false"
+            elif isinstance(value, (dict, list)):
+                val_str = _json_dumps(value).decode("utf-8")
+            else:
+                val_str = str(value)
             prefix_parts.append(
                 b"--"
                 + b
                 + b'\r\nContent-Disposition: form-data; name="'
-                + key.encode("utf-8")
+                + BotAPIAdapter._escape_disposition_value(key).encode("utf-8")
                 + b'"\r\n\r\n'
                 + val_str.encode("utf-8")
                 + b"\r\n"
@@ -658,15 +715,18 @@ class BotAPIAdapter:
         file_segments: list[tuple[bytes, bytes | Path, bytes]] = []
         total_len = sum(len(p) for p in prefix_parts)
         for field_name, (filename, content, mime) in files.items():
+            safe_field = BotAPIAdapter._escape_disposition_value(field_name)
+            safe_name = BotAPIAdapter._escape_disposition_value(filename)
+            safe_mime = mime.replace("\r", "").replace("\n", "")
             head = (
                 b"--"
                 + b
                 + b'\r\nContent-Disposition: form-data; name="'
-                + field_name.encode("utf-8")
+                + safe_field.encode("utf-8")
                 + b'"; filename="'
-                + filename.encode("utf-8")
+                + safe_name.encode("utf-8")
                 + b'"\r\nContent-Type: '
-                + mime.encode("ascii")
+                + safe_mime.encode("latin-1", "replace")
                 + b"\r\n\r\n"
             )
             tail = b"\r\n"
@@ -714,17 +774,20 @@ class BotAPIAdapter:
         return await self._call(method, data or None)
 
     async def _get_aiohttp_session(self) -> Any:
-        if self._aiohttp_session is None or self._aiohttp_session.closed:
-            connector = _aiohttp.TCPConnector(
-                limit=max(self._pool_size * 4, 32),
-                ttl_dns_cache=300,
-                ssl=self._ssl_ctx if self._ssl_ctx is not None else False,
-            )
-            self._aiohttp_session = _aiohttp.ClientSession(
-                connector=connector,
-                json_serialize=lambda obj: _json_dumps(obj).decode("utf-8"),
-            )
-        return self._aiohttp_session
+        if self._aiohttp_lock is None:
+            self._aiohttp_lock = asyncio.Lock()
+        async with self._aiohttp_lock:
+            if self._aiohttp_session is None or self._aiohttp_session.closed:
+                connector = _aiohttp.TCPConnector(
+                    limit=max(self._pool_size * 4, 32),
+                    ttl_dns_cache=300,
+                    ssl=self._ssl_ctx if self._ssl_ctx is not None else False,
+                )
+                self._aiohttp_session = _aiohttp.ClientSession(
+                    connector=connector,
+                    json_serialize=lambda obj: _json_dumps(obj).decode("utf-8"),
+                )
+            return self._aiohttp_session
 
     async def _request_aiohttp(
         self,
@@ -743,11 +806,12 @@ class BotAPIAdapter:
                 for key, value in (payload or {}).items():
                     if value is None:
                         continue
-                    val_str = (
-                        _json_dumps(value).decode("utf-8")
-                        if isinstance(value, (dict, list))
-                        else str(value)
-                    )
+                    if isinstance(value, bool):
+                        val_str = "true" if value else "false"
+                    elif isinstance(value, (dict, list)):
+                        val_str = _json_dumps(value).decode("utf-8")
+                    else:
+                        val_str = str(value)
                     form.add_field(key, val_str)
                 opened_handles: list[Any] = []
                 try:
@@ -777,21 +841,22 @@ class BotAPIAdapter:
                 ) as resp:
                     status = resp.status
                     raw = await resp.read()
-            data = _json_loads(raw)
+            try:
+                data = _json_loads(raw)
+            except ValueError as exc:
+                if status == 429:
+                    raise FloodWaitError(1.0, f"Telegram Bot API rate limit ({method})") from None
+                raise AdapterError(
+                    f"Bot API request failed ({method}): {self._scrub_token(str(exc))}"
+                ) from None
+        except FloodWaitError:
+            raise
         except Exception as exc:
-            raise AdapterError(f"Bot API request failed ({method}): {exc}") from exc
-
-        if not data.get("ok", False):
-            params = data.get("parameters") or {}
-            retry_after = params.get("retry_after")
-            if status == 429 or retry_after is not None:
-                raise FloodWaitError(float(retry_after or 1), data.get("description"))
-            err_code = int(data.get("error_code") or status or 0) or None
             raise AdapterError(
-                f"Telegram Bot API error ({method}): {data.get('description', status)}",
-                error_code=err_code,
-            )
-        return data.get("result")
+                f"Bot API request failed ({method}): {self._scrub_token(str(exc))}"
+            ) from None
+
+        return self._parse_response(method, status, data)
 
     async def _call(
         self,
@@ -801,6 +866,8 @@ class BotAPIAdapter:
         files: dict[str, tuple[str, bytes | Path, str]] | None = None,
         timeout: float = 30.0,
     ) -> Any:
+        if not isinstance(method, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", method):
+            raise AdapterError(f"Invalid Bot API method name: {method!r}")
         if self._use_aiohttp:
             return await self._request_aiohttp(method, payload, files=files, timeout=timeout)
         loop = asyncio.get_running_loop()
@@ -820,11 +887,50 @@ class BotAPIAdapter:
     async def __aexit__(self, *_: Any) -> None:
         await self.disconnect()
 
+    def _signal_shutdown(self) -> None:
+        try:
+            self._queue.put_nowait(None)
+        except asyncio.QueueFull:
+            try:
+                _ = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+    def _drain_shutdown_sentinels(self) -> None:
+        kept: list[UpdateEvent] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None:
+                kept.append(item)
+        for item in kept:
+            try:
+                self._queue.put_nowait(item)
+            except asyncio.QueueFull:
+                break
+
     async def connect(self) -> None:
         if self._connected:
             return
+        if self._executor_shutdown:
+            self._executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(self._pool_size, 4),
+                thread_name_prefix="shirdal-http",
+            )
+            self._executor_shutdown = False
+        self._drain_shutdown_sentinels()
         if self._fetch_me:
-            await self.get_me()
+            try:
+                await self.get_me()
+            except Exception:
+                await self.disconnect()
+                raise
         self._connected = True
         self._poll_conn = self._new_connection(float(self._poll_timeout + 10))
         self._poller_task = asyncio.create_task(self._poll_loop())
@@ -856,16 +962,20 @@ class BotAPIAdapter:
             await self._aiohttp_session.close()
             self._aiohttp_session = None
 
-        if getattr(self, "_executor", None) is not None:
+        if getattr(self, "_executor", None) is not None and not self._executor_shutdown:
             self._executor.shutdown(wait=False)
+            self._executor_shutdown = True
 
-        await self._queue.put(None)
+        self._signal_shutdown()
 
     async def _poll_loop(self) -> None:
         backoff = 1.0
+        loop = asyncio.get_running_loop()
         while self._connected:
             try:
-                updates = await asyncio.to_thread(
+                if self._poll_conn is None and self._connected:
+                    self._poll_conn = self._new_connection(float(self._poll_timeout + 10))
+                fn = functools.partial(
                     self._request_sync,
                     "getUpdates",
                     {
@@ -876,15 +986,16 @@ class BotAPIAdapter:
                     timeout=float(self._poll_timeout + 10),
                     dedicated_conn=self._poll_conn,
                 )
+                updates = await loop.run_in_executor(self._executor, fn)
                 backoff = 1.0
                 if isinstance(updates, list):
                     for upd in updates:
-                        upd_id = int(upd.get("update_id", 0))
-                        if upd_id >= self._offset:
-                            self._offset = upd_id + 1
+                        upd_id = int(upd.get("update_id", 0)) if isinstance(upd, dict) else 0
                         event = self._normalize_update(upd)
                         if event is not None:
                             await self._queue.put(event)
+                        if upd_id >= self._offset:
+                            self._offset = upd_id + 1
             except FloodWaitError as exc:
                 await asyncio.sleep(exc.seconds)
             except asyncio.CancelledError:
@@ -897,7 +1008,7 @@ class BotAPIAdapter:
                         exc,
                     )
                     self._connected = False
-                    await self._queue.put(None)
+                    self._signal_shutdown()
                     break
                 logger.warning("Bot API polling error: %s (retrying in %.1fs)", exc, backoff)
                 await asyncio.sleep(backoff)
@@ -908,51 +1019,32 @@ class BotAPIAdapter:
                 backoff = min(30.0, backoff * 2.0)
 
     def _normalize_update(self, upd: dict[str, Any]) -> UpdateEvent | None:
-        if "message" in upd:
-            return UpdateEvent(
-                type=EventType.NEW_MESSAGE,
-                message=self._normalize_message(upd["message"]),
-                raw=upd,
-            )
-        if "guest_message" in upd:
-            return UpdateEvent(
-                type=EventType.NEW_MESSAGE,
-                message=self._normalize_message(upd["guest_message"]),
-                raw=upd,
-            )
-        if "edited_message" in upd:
-            return UpdateEvent(
-                type=EventType.EDIT_MESSAGE,
-                message=self._normalize_message(upd["edited_message"]),
-                raw=upd,
-            )
-        if "channel_post" in upd:
-            return UpdateEvent(
-                type=EventType.NEW_MESSAGE,
-                message=self._normalize_message(upd["channel_post"]),
-                raw=upd,
-            )
-        if "edited_channel_post" in upd:
-            return UpdateEvent(
-                type=EventType.EDIT_MESSAGE,
-                message=self._normalize_message(upd["edited_channel_post"]),
-                raw=upd,
-            )
-        if "business_message" in upd:
-            return UpdateEvent(
-                type=EventType.NEW_MESSAGE,
-                message=self._normalize_message(upd["business_message"]),
-                raw=upd,
-            )
-        if "edited_business_message" in upd:
-            return UpdateEvent(
-                type=EventType.EDIT_MESSAGE,
-                message=self._normalize_message(upd["edited_business_message"]),
-                raw=upd,
-            )
+        if not isinstance(upd, dict):
+            return None
+        for msg_key, ev_type in (
+            ("message", EventType.NEW_MESSAGE),
+            ("guest_message", EventType.NEW_MESSAGE),
+            ("edited_message", EventType.EDIT_MESSAGE),
+            ("channel_post", EventType.NEW_MESSAGE),
+            ("edited_channel_post", EventType.EDIT_MESSAGE),
+            ("business_message", EventType.NEW_MESSAGE),
+            ("edited_business_message", EventType.EDIT_MESSAGE),
+        ):
+            if msg_key in upd:
+                sub = upd[msg_key]
+                if not isinstance(sub, dict):
+                    return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+                return UpdateEvent(
+                    type=ev_type,
+                    message=self._normalize_message(sub),
+                    raw=upd,
+                )
         if "deleted_business_messages" in upd:
             dbm = upd["deleted_business_messages"]
-            chat_raw = dbm.get("chat") or {}
+            if not isinstance(dbm, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            chat_raw = dbm.get("chat") if isinstance(dbm.get("chat"), dict) else {}
+            msg_ids = dbm.get("message_ids") if isinstance(dbm.get("message_ids"), list) else []
             msg = MessageEvent(
                 id=0,
                 chat=ChatRef(
@@ -961,30 +1053,58 @@ class BotAPIAdapter:
                     title=chat_raw.get("title") or chat_raw.get("username"),
                 ),
                 sender=None,
-                deleted_ids=[int(x) for x in dbm.get("message_ids", [])],
+                deleted_ids=[int(x) for x in msg_ids],
                 raw=dbm,
             )
             return UpdateEvent(type=EventType.DELETE_MESSAGE, message=msg, raw=upd)
         if "widget_query" in upd or "shared_widget_query" in upd:
-            wq = upd.get("widget_query") or upd.get("shared_widget_query") or {}
-            from_raw = wq.get("from") or {}
+            wq = upd.get("widget_query") if isinstance(upd.get("widget_query"), dict) else upd.get("shared_widget_query")
+            if not isinstance(wq, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            msg_raw = wq.get("message")
+            from_raw = wq.get("from") if isinstance(wq.get("from"), dict) else {}
             uid = int(from_raw.get("id", 0))
-            msg = MessageEvent(
-                id=0,
-                chat=ChatRef(id=uid, type="private"),
-                sender=UserRef(
-                    id=uid,
-                    username=from_raw.get("username"),
-                    first_name=from_raw.get("first_name"),
-                ) if uid else None,
-                callback_id=str(wq.get("id", "")),
-                callback_data=wq.get("data"),
-                raw=wq,
-            )
+            if isinstance(msg_raw, dict) and msg_raw:
+                msg = self._normalize_message(msg_raw)
+                if uid:
+                    msg.sender = UserRef(
+                        id=uid,
+                        username=from_raw.get("username"),
+                        first_name=from_raw.get("first_name"),
+                        is_self=self.bot_id is not None and uid == self.bot_id,
+                    )
+                msg.callback_id = str(wq.get("id", ""))
+                msg.callback_data = wq.get("data")
+                msg.raw = wq
+            else:
+                chat_raw = wq.get("chat")
+                if isinstance(chat_raw, dict) and chat_raw:
+                    chat = ChatRef(
+                        id=int(chat_raw.get("id", uid)),
+                        type=str(chat_raw.get("type", "private")),
+                        title=chat_raw.get("title") or chat_raw.get("username"),
+                    )
+                else:
+                    chat = ChatRef(id=uid, type="private")
+                msg = MessageEvent(
+                    id=int(wq.get("message_id", 0)),
+                    chat=chat,
+                    sender=UserRef(
+                        id=uid,
+                        username=from_raw.get("username"),
+                        first_name=from_raw.get("first_name"),
+                        is_self=self.bot_id is not None and uid == self.bot_id,
+                    ) if uid else None,
+                    callback_id=str(wq.get("id", "")),
+                    callback_data=wq.get("data"),
+                    raw=wq,
+                )
             return UpdateEvent(type=EventType.CALLBACK_QUERY, message=msg, raw=upd)
         if "stopped_message_generation" in upd:
             smg = upd["stopped_message_generation"]
-            chat_raw = smg.get("chat") or {}
+            if not isinstance(smg, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            chat_raw = smg.get("chat") if isinstance(smg.get("chat"), dict) else {}
             msg = MessageEvent(
                 id=int(smg.get("message_id", 0)),
                 chat=ChatRef(id=int(chat_raw.get("id", 0)), type=str(chat_raw.get("type", "private"))),
@@ -996,7 +1116,9 @@ class BotAPIAdapter:
             return UpdateEvent(type=EventType.RAW, raw=upd)
         if "message_reaction_count" in upd:
             mrc = upd["message_reaction_count"]
-            chat_raw = mrc.get("chat") or {}
+            if not isinstance(mrc, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            chat_raw = mrc.get("chat") if isinstance(mrc.get("chat"), dict) else {}
             msg = MessageEvent(
                 id=int(mrc.get("message_id", 0)),
                 chat=ChatRef(id=int(chat_raw.get("id", 0)), type=str(chat_raw.get("type", "private"))),
@@ -1005,8 +1127,10 @@ class BotAPIAdapter:
             )
             return UpdateEvent(type=EventType.MESSAGE_REACTION, message=msg, raw=upd)
         if "chat_boost" in upd or "removed_chat_boost" in upd:
-            cb = upd.get("chat_boost") or upd.get("removed_chat_boost") or {}
-            chat_raw = cb.get("chat") or {}
+            cb = upd.get("chat_boost") if isinstance(upd.get("chat_boost"), dict) else upd.get("removed_chat_boost")
+            if not isinstance(cb, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            chat_raw = cb.get("chat") if isinstance(cb.get("chat"), dict) else {}
             msg = MessageEvent(
                 id=0,
                 chat=ChatRef(id=int(chat_raw.get("id", 0)), type=str(chat_raw.get("type", "supergroup"))),
@@ -1016,14 +1140,16 @@ class BotAPIAdapter:
             return UpdateEvent(type=EventType.CHAT_MEMBER, message=msg, raw=upd)
         if "callback_query" in upd:
             cb = upd["callback_query"]
-            msg_raw = cb.get("message") or {}
+            if not isinstance(cb, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            msg_raw = cb.get("message") if isinstance(cb.get("message"), dict) else {}
+            from_raw = cb.get("from") if isinstance(cb.get("from"), dict) else None
             msg = self._normalize_message(msg_raw) if msg_raw else MessageEvent(
                 id=0,
-                chat=ChatRef(id=int((cb.get("from") or {}).get("id", 0)), type="private"),
+                chat=ChatRef(id=int((from_raw or {}).get("id", 0)), type="private"),
                 sender=None,
             )
-            from_raw = cb.get("from")
-            if isinstance(from_raw, dict):
+            if from_raw is not None:
                 uid = int(from_raw.get("id", 0))
                 msg.sender = UserRef(
                     id=uid,
@@ -1040,7 +1166,9 @@ class BotAPIAdapter:
             return UpdateEvent(type=EventType.CALLBACK_QUERY, message=msg, raw=upd)
         if "inline_query" in upd:
             iq = upd["inline_query"]
-            from_raw = iq.get("from") or {}
+            if not isinstance(iq, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            from_raw = iq.get("from") if isinstance(iq.get("from"), dict) else {}
             uid = int(from_raw.get("id", 0))
             sender = UserRef(
                 id=uid,
@@ -1061,7 +1189,9 @@ class BotAPIAdapter:
             return UpdateEvent(type=EventType.INLINE_QUERY, message=msg, raw=upd)
         if "pre_checkout_query" in upd:
             pcq = upd["pre_checkout_query"]
-            from_raw = pcq.get("from") or {}
+            if not isinstance(pcq, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            from_raw = pcq.get("from") if isinstance(pcq.get("from"), dict) else {}
             uid = int(from_raw.get("id", 0))
             sender = UserRef(
                 id=uid,
@@ -1079,7 +1209,9 @@ class BotAPIAdapter:
             return UpdateEvent(type=EventType.PRE_CHECKOUT_QUERY, message=msg, raw=upd)
         if "shipping_query" in upd:
             sq = upd["shipping_query"]
-            from_raw = sq.get("from") or {}
+            if not isinstance(sq, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            from_raw = sq.get("from") if isinstance(sq.get("from"), dict) else {}
             uid = int(from_raw.get("id", 0))
             sender = UserRef(
                 id=uid,
@@ -1097,8 +1229,10 @@ class BotAPIAdapter:
             return UpdateEvent(type=EventType.SHIPPING_QUERY, message=msg, raw=upd)
         if "chat_join_request" in upd:
             cjr = upd["chat_join_request"]
-            chat_raw = cjr.get("chat") or {}
-            from_raw = cjr.get("from") or {}
+            if not isinstance(cjr, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            chat_raw = cjr.get("chat") if isinstance(cjr.get("chat"), dict) else {}
+            from_raw = cjr.get("from") if isinstance(cjr.get("from"), dict) else {}
             uid = int(from_raw.get("id", 0))
             sender = UserRef(
                 id=uid,
@@ -1120,15 +1254,29 @@ class BotAPIAdapter:
             return UpdateEvent(type=EventType.CHAT_JOIN_REQUEST, message=msg, raw=upd)
         if "message_reaction" in upd:
             mr = upd["message_reaction"]
-            chat_raw = mr.get("chat") or {}
-            user_raw = mr.get("user") or {}
-            uid = int(user_raw.get("id", 0))
-            sender = UserRef(
-                id=uid,
-                username=user_raw.get("username"),
-                first_name=user_raw.get("first_name"),
-                is_self=self.bot_id is not None and uid == self.bot_id,
-            ) if user_raw else None
+            if not isinstance(mr, dict):
+                return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+            chat_raw = mr.get("chat") if isinstance(mr.get("chat"), dict) else {}
+            user_raw = mr.get("user") if isinstance(mr.get("user"), dict) else {}
+            actor_chat = mr.get("actor_chat") if isinstance(mr.get("actor_chat"), dict) else {}
+            if user_raw:
+                uid = int(user_raw.get("id", 0))
+                sender = UserRef(
+                    id=uid,
+                    username=user_raw.get("username"),
+                    first_name=user_raw.get("first_name"),
+                    is_self=self.bot_id is not None and uid == self.bot_id,
+                )
+            elif actor_chat:
+                cid = int(actor_chat.get("id", 0))
+                sender = UserRef(
+                    id=cid,
+                    username=actor_chat.get("username"),
+                    first_name=actor_chat.get("title") or actor_chat.get("username"),
+                    is_self=self.bot_id is not None and cid == self.bot_id,
+                )
+            else:
+                sender = None
             msg = MessageEvent(
                 id=int(mr.get("message_id", 0)),
                 chat=ChatRef(
@@ -1143,15 +1291,21 @@ class BotAPIAdapter:
         for member_key in ("my_chat_member", "chat_member"):
             if member_key in upd:
                 cm = upd[member_key]
-                chat_raw = cm.get("chat") or {}
-                from_raw = cm.get("from") or {}
+                if not isinstance(cm, dict):
+                    return UpdateEvent(type=EventType.RAW, message=None, raw=upd)
+                chat_raw = cm.get("chat") if isinstance(cm.get("chat"), dict) else {}
+                from_raw = cm.get("from") if isinstance(cm.get("from"), dict) else {}
                 uid = int(from_raw.get("id", 0))
-                sender = UserRef(
-                    id=uid,
-                    username=from_raw.get("username"),
-                    first_name=from_raw.get("first_name"),
-                    is_self=self.bot_id is not None and uid == self.bot_id,
-                ) if from_raw else None
+                sender = (
+                    UserRef(
+                        id=uid,
+                        username=from_raw.get("username"),
+                        first_name=from_raw.get("first_name"),
+                        is_self=self.bot_id is not None and uid == self.bot_id,
+                    )
+                    if from_raw
+                    else None
+                )
                 msg = MessageEvent(
                     id=0,
                     chat=ChatRef(
@@ -1213,7 +1367,7 @@ class BotAPIAdapter:
                 file_id=largest.get("file_id"),
                 file_size=largest.get("file_size"),
             )
-        for key in ("video", "document", "voice", "audio", "sticker", "animation"):
+        for key in ("video", "video_note", "document", "voice", "audio", "sticker", "animation"):
             item = msg.get(key)
             if isinstance(item, dict):
                 return MediaRef(
@@ -1349,7 +1503,11 @@ class BotAPIAdapter:
         try:
             await self._call("deleteMessages", {"chat_id": chat_id, "message_ids": message_ids})
             return len(message_ids)
-        except AdapterError:
+        except FloodWaitError:
+            raise
+        except AdapterError as exc:
+            if exc.error_code not in (400, 404, None):
+                raise
             deleted = 0
             for mid in message_ids:
                 await self._call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
@@ -1417,6 +1575,10 @@ class BotAPIAdapter:
             "video": ("sendVideo", "video"),
             "audio": ("sendAudio", "audio"),
             "document": ("sendDocument", "document"),
+            "voice": ("sendVoice", "voice"),
+            "video_note": ("sendVideoNote", "video_note"),
+            "animation": ("sendAnimation", "animation"),
+            "sticker": ("sendSticker", "sticker"),
         }
 
         if isinstance(media, bytes):
@@ -1536,9 +1698,18 @@ class BotAPIAdapter:
             file_id = message.media.file_id
 
         file_info = await self._call("getFile", {"file_id": file_id})
-        remote_path = file_info.get("file_path")
-        if not remote_path:
-            raise AdapterError("Bot API getFile did not return file_path")
+        if not isinstance(file_info, dict):
+            raise AdapterError("Bot API getFile did not return a valid object")
+        remote_path = str(file_info.get("file_path") or "").lstrip("/")
+        decoded_path = unquote(remote_path)
+        if (
+            not remote_path
+            or any(ch in remote_path for ch in ("\\", "?", "#", "\r", "\n"))
+            or any(ch in decoded_path for ch in ("\\", "?", "#", "\r", "\n"))
+            or ".." in remote_path.split("/")
+            or ".." in decoded_path.split("/")
+        ):
+            raise AdapterError("Bot API getFile did not return a valid file_path")
 
         def _download_sync(dest_path: Path | None) -> Path | bytes:
             conn = self._new_connection(120.0)
@@ -1557,6 +1728,10 @@ class BotAPIAdapter:
                             break
                         fh.write(chunk)
                 return dest_path
+            except (http.client.HTTPException, OSError, ValueError) as exc:
+                raise AdapterError(
+                    f"Failed to download file: {self._scrub_token(str(exc))}"
+                ) from None
             finally:
                 conn.close()
 
@@ -1922,8 +2097,9 @@ class BotAPIAdapter:
             payload["pay_for_upgrade"] = bool(pay_for_upgrade)
         if text is not None:
             payload["text"] = text
-        if text_parse_mode is not None:
-            payload["text_parse_mode"] = text_parse_mode
+        pm = self._map_parse_mode(text_parse_mode)
+        if pm:
+            payload["text_parse_mode"] = pm
         if text_entities is not None:
             payload["text_entities"] = list(text_entities)
         return bool(await self._call("sendGift", payload))
@@ -1946,8 +2122,9 @@ class BotAPIAdapter:
         }
         if text is not None:
             payload["text"] = text
-        if text_parse_mode is not None:
-            payload["text_parse_mode"] = text_parse_mode
+        pm = self._map_parse_mode(text_parse_mode)
+        if pm:
+            payload["text_parse_mode"] = pm
         if text_entities is not None:
             payload["text_entities"] = list(text_entities)
         return bool(await self._call("giftPremiumSubscription", payload))
@@ -1975,8 +2152,9 @@ class BotAPIAdapter:
         }
         if caption is not None:
             payload["caption"] = caption
-        if parse_mode is not None:
-            payload["parse_mode"] = parse_mode
+        pm = self._map_parse_mode(parse_mode)
+        if pm:
+            payload["parse_mode"] = pm
         if caption_entities is not None:
             payload["caption_entities"] = list(caption_entities)
         if areas is not None:
@@ -2007,8 +2185,9 @@ class BotAPIAdapter:
         }
         if caption is not None:
             payload["caption"] = caption
-        if parse_mode is not None:
-            payload["parse_mode"] = parse_mode
+        pm = self._map_parse_mode(parse_mode)
+        if pm:
+            payload["parse_mode"] = pm
         if caption_entities is not None:
             payload["caption_entities"] = list(caption_entities)
         if areas is not None:
@@ -2543,12 +2722,14 @@ class BotAPIAdapter:
         }
         if poll_type is not None:
             payload["type"] = poll_type
-        if question_parse_mode is not None:
-            payload["question_parse_mode"] = question_parse_mode
+        qpm = self._map_parse_mode(question_parse_mode)
+        if qpm:
+            payload["question_parse_mode"] = qpm
         if explanation is not None:
             payload["explanation"] = explanation
-        if explanation_parse_mode is not None:
-            payload["explanation_parse_mode"] = explanation_parse_mode
+        epm = self._map_parse_mode(explanation_parse_mode)
+        if epm:
+            payload["explanation_parse_mode"] = epm
         if description is not None:
             payload["description"] = description
         if media is not None:
@@ -2650,8 +2831,9 @@ class BotAPIAdapter:
         payload: dict[str, Any] = {"chat_id": chat_id, "photo": photo, "video": video}
         if caption is not None:
             payload["caption"] = caption
-        if parse_mode is not None:
-            payload["parse_mode"] = parse_mode
+        pm = self._map_parse_mode(parse_mode)
+        if pm:
+            payload["parse_mode"] = pm
         if message_thread_id is not None:
             payload["message_thread_id"] = int(message_thread_id)
         if reply_to is not None:
@@ -3050,9 +3232,14 @@ class WebhookServer:
             try:
                 if update is None:
                     return
-                event = self.adapter._normalize_update(update)
-                if event is not None:
-                    await self.adapter._queue.put(event)
+                try:
+                    event = self.adapter._normalize_update(update)
+                    if event is not None:
+                        await self.adapter._queue.put(event)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Failed to process webhook update")
             finally:
                 q.task_done()
 
@@ -3077,10 +3264,21 @@ class WebhookServer:
         await self._server.wait_closed()
         self._server = None
         if self._work_queue is not None:
+            try:
+                await asyncio.wait_for(self._work_queue.join(), timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError):
+                pass
             for _ in self._worker_tasks:
-                await self._work_queue.put(None)
+                try:
+                    self._work_queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    break
         if self._worker_tasks:
-            await asyncio.gather(*self._worker_tasks, return_exceptions=True)
+            done, pending = await asyncio.wait(self._worker_tasks, timeout=2.0)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             self._worker_tasks.clear()
         self._work_queue = None
 
@@ -3110,6 +3308,10 @@ class WebhookServer:
             raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
         except Exception:
             writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
             return
 
         try:
@@ -3122,10 +3324,23 @@ class WebhookServer:
             method, req_target = request_line[0].upper(), request_line[1].split("?", 1)[0]
 
             headers: dict[str, str] = {}
+            content_length_seen = False
+            transfer_encoding_seen = False
             for line in lines[1:]:
                 if ":" in line:
                     k, v = line.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
+                    key = k.strip().lower()
+                    val = v.strip()
+                    if key == "content-length":
+                        if content_length_seen:
+                            await self._write_response(
+                                writer, 400, "Bad Request", {"ok": False, "error": "duplicate content-length"}
+                            )
+                            return
+                        content_length_seen = True
+                    elif key == "transfer-encoding":
+                        transfer_encoding_seen = True
+                    headers[key] = val
 
             if req_target == "/health" and method == "GET":
                 await self._write_response(writer, 200, "OK", {"ok": True, "status": "healthy"})
@@ -3139,13 +3354,29 @@ class WebhookServer:
                 await self._write_response(writer, 405, "Method Not Allowed", {"ok": False, "error": "method not allowed"})
                 return
 
-            if self.secret_token is not None:
-                got_secret = headers.get("x-telegram-bot-api-secret-token")
-                if got_secret != self.secret_token:
+            if self.secret_token:
+                got_secret = headers.get("x-telegram-bot-api-secret-token") or ""
+                if not hmac.compare_digest(
+                    got_secret.encode("utf-8"), self.secret_token.encode("utf-8")
+                ):
                     await self._write_response(writer, 403, "Forbidden", {"ok": False, "error": "invalid secret token"})
                     return
 
-            content_length = int(headers.get("content-length", "0"))
+            if transfer_encoding_seen:
+                await self._write_response(
+                    writer,
+                    400,
+                    "Bad Request",
+                    {"ok": False, "error": "transfer-encoding not supported"},
+                )
+                return
+
+            raw_content_length = headers.get("content-length", "0")
+            try:
+                content_length = int(raw_content_length)
+            except ValueError:
+                await self._write_response(writer, 400, "Bad Request", {"ok": False, "error": "invalid content-length"})
+                return
             if content_length < 0 or content_length > self.max_body_bytes:
                 await self._write_response(writer, 413, "Payload Too Large", {"ok": False, "error": "payload too large"})
                 return
@@ -3173,8 +3404,11 @@ class WebhookServer:
                     await self.adapter._queue.put(event)
             await self._write_response(writer, 200, "OK", {"ok": True})
         except Exception as exc:
+            logger.warning("Webhook request error: %s", exc)
             try:
-                await self._write_response(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+                await self._write_response(
+                    writer, 400, "Bad Request", {"ok": False, "error": "bad request"}
+                )
             except Exception:
                 pass
         finally:

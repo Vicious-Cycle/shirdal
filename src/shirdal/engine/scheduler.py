@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,6 +28,7 @@ class Scheduler:
         self._bot = bot
         self._jobs: list[ScheduledJob] = []
         self._one_shots: set[asyncio.Task[Any]] = set()
+        self._cancelling: set[asyncio.Task[Any]] = set()
         self._running = False
 
     @property
@@ -42,6 +44,7 @@ class Scheduler:
 
     def _start_job(self, job: ScheduledJob) -> None:
         async def _runner() -> None:
+            next_run = time.monotonic() + (0.0 if job.run_immediately else job.interval)
             if not job.run_immediately:
                 await asyncio.sleep(job.interval)
             while self._running:
@@ -51,7 +54,12 @@ class Scheduler:
                     raise
                 except Exception:
                     logger.exception("Unhandled exception in scheduled job %r", getattr(job.func, "__name__", job.func))
-                await asyncio.sleep(job.interval)
+                next_run += job.interval
+                delay = next_run - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                else:
+                    next_run = time.monotonic()
 
         job.task = asyncio.create_task(_runner())
 
@@ -78,9 +86,14 @@ class Scheduler:
 
     def schedule_once(self, delay: float, func: JobFunc) -> asyncio.Task[Any]:
         async def _runner() -> None:
-            if delay > 0:
-                await asyncio.sleep(delay)
-            await self._invoke(func)
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                await self._invoke(func)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("One-shot scheduled job %r failed", func)
 
         task = asyncio.create_task(_runner())
         self._one_shots.add(task)
@@ -94,6 +107,8 @@ class Scheduler:
             if job.plugin_name == plugin_name:
                 if job.task is not None and not job.task.done():
                     job.task.cancel()
+                    self._cancelling.add(job.task)
+                    job.task.add_done_callback(self._cancelling.discard)
                 removed += 1
             else:
                 kept.append(job)
@@ -118,6 +133,11 @@ class Scheduler:
             if not t.done():
                 t.cancel()
                 tasks.append(t)
+        for t in list(self._cancelling):
+            if not t.done():
+                t.cancel()
+                tasks.append(t)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._one_shots.clear()
+        self._cancelling.clear()

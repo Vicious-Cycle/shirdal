@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import sqlite3
 import time
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -289,6 +291,8 @@ class RedisWorkflowStore:
             run = await self.get_run(str(rid))
             if run is not None and run.status == "waiting" and run.wait_kind == "sleep" and run.wake_at is not None and run.wake_at <= now:
                 out.append(run)
+            elif (run is None or run.status != "waiting" or run.wait_kind != "sleep") and hasattr(self._redis, "zrem"):
+                await self._redis.zrem(timers_key, rid)
         return out
 
 
@@ -329,7 +333,7 @@ class WorkflowContext:
             return entry["value"]
 
         res = fn()
-        if asyncio.iscoroutine(res):
+        if inspect.isawaitable(res):
             res = await res
         self.run.history.append({"key": key, "value": res})
         self._cursor += 1
@@ -409,8 +413,15 @@ class WorkflowEngine:
     def __init__(self, store: WorkflowStore | None = None) -> None:
         self.store: WorkflowStore = store or MemoryWorkflowStore()
         self._workflows: dict[str, Callable[[WorkflowContext], Awaitable[Any]]] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._default_adapter: Any = None
+
+    def _get_lock(self, run_id: str) -> asyncio.Lock:
+        lock = self._locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[run_id] = lock
+        return lock
 
     def workflow(self, name: str) -> Callable[[Callable[[WorkflowContext], Awaitable[Any]]], Callable[[WorkflowContext], Awaitable[Any]]]:
         def decorator(fn: Callable[[WorkflowContext], Awaitable[Any]]) -> Callable[[WorkflowContext], Awaitable[Any]]:
@@ -442,74 +453,97 @@ class WorkflowEngine:
         return await self._drive(run, adapter)
 
     async def signal(self, run_id: str, signal_name: str, payload: Any = None, *, adapter: Any = None) -> bool:
-        run = await self.store.get_run(run_id)
-        if run is None or run.status != "waiting" or run.wait_kind != "signal" or not run.wait_key:
-            return False
-        expected_prefix = f"{signal_name}:"
-        if not run.wait_key.startswith(expected_prefix):
-            return False
-        step_key = run.wait_key[len(expected_prefix) :]
-        run.history.append({"key": step_key, "value": payload})
-        run.status = "running"
-        run.wait_kind = None
-        run.wait_key = None
-        await self.store.save_run(run)
-        await self._drive(run, adapter if adapter is not None else self._default_adapter)
+        lock = self._get_lock(run_id)
+        async with lock:
+            run = await self.store.get_run(run_id)
+            if run is None or run.status != "waiting" or run.wait_kind != "signal" or not run.wait_key:
+                return False
+            expected_prefix = f"{signal_name}:"
+            if not run.wait_key.startswith(expected_prefix):
+                return False
+            step_key = run.wait_key[len(expected_prefix) :]
+            run.history.append({"key": step_key, "value": payload})
+            run.status = "running"
+            run.wait_kind = None
+            run.wait_key = None
+            await self.store.save_run(run)
+            await self._drive_unlocked(run, adapter if adapter is not None else self._default_adapter)
         return True
 
     async def tick_timers(self, adapter: Any, *, now: float | None = None) -> int:
         ts = time.time() if now is None else float(now)
         due = await self.store.list_due_timers(ts)
         resumed = 0
-        for run in due:
-            step_key = run.wait_key or f"sleep:{len(run.history)}"
-            run.history.append({"key": step_key, "value": True})
-            run.status = "running"
-            run.wait_kind = None
-            run.wait_key = None
-            run.wake_at = None
-            await self.store.save_run(run)
-            await self._drive(run, adapter)
-            resumed += 1
+        for candidate in due:
+            lock = self._get_lock(candidate.run_id)
+            async with lock:
+                run = await self.store.get_run(candidate.run_id)
+                if run is None or run.status != "waiting" or run.wait_kind != "sleep":
+                    continue
+                if run.wake_at is not None and run.wake_at > ts:
+                    continue
+                step_key = run.wait_key or f"sleep:{len(run.history)}"
+                run.history.append({"key": step_key, "value": True})
+                run.status = "running"
+                run.wait_kind = None
+                run.wait_key = None
+                run.wake_at = None
+                await self.store.save_run(run)
+                await self._drive_unlocked(run, adapter)
+                resumed += 1
         return resumed
 
     async def _on_message(self, ctx: Context) -> None:
         if not ctx.sender_id:
             return
-        run = await self.store.find_waiting_input(ctx.chat_id, ctx.sender_id)
-        if run is None:
+        candidate = await self.store.find_waiting_input(ctx.chat_id, ctx.sender_id)
+        if candidate is None:
             return
-        step_key = run.wait_key or f"ask:{len(run.history)}"
-        run.history.append({"key": step_key, "value": ctx.text})
-        run.status = "running"
-        run.wait_kind = None
-        run.wait_key = None
-        await self.store.save_run(run)
-        await self._drive(run, ctx.adapter)
+        lock = self._get_lock(candidate.run_id)
+        async with lock:
+            run = await self.store.get_run(candidate.run_id)
+            if run is None or run.status != "waiting" or run.wait_kind != "input":
+                return
+            step_key = run.wait_key or f"ask:{len(run.history)}"
+            run.history.append({"key": step_key, "value": ctx.text})
+            run.status = "running"
+            run.wait_kind = None
+            run.wait_key = None
+            await self.store.save_run(run)
+            await self._drive_unlocked(run, ctx.adapter)
 
     async def _drive(self, run: WorkflowRun, adapter: Any) -> WorkflowRun:
+        lock = self._get_lock(run.run_id)
+        async with lock:
+            return await self._drive_unlocked(run, adapter)
+
+    async def _drive_unlocked(self, run: WorkflowRun, adapter: Any) -> WorkflowRun:
         if adapter is not None:
             self._default_adapter = adapter
-        lock = self._locks.setdefault(run.run_id, asyncio.Lock())
-        async with lock:
-            fn = self._workflows.get(run.workflow_name)
-            if fn is None:
-                run.status = "failed"
-                run.error = f"Workflow {run.workflow_name!r} is not registered."
-                await self.store.save_run(run)
-                return run
-            wf_ctx = WorkflowContext(run, adapter, self.store)
-            try:
-                res = await fn(wf_ctx)
-                run.status = "completed"
-                run.result = res
-                run.wait_kind = None
-                run.wait_key = None
-                await self.store.save_run(run)
-            except _SuspendWorkflow:
-                pass
-            except Exception as exc:
-                run.status = "failed"
-                run.error = str(exc)
-                await self.store.save_run(run)
+        fn = self._workflows.get(run.workflow_name)
+        if fn is None:
+            run.status = "failed"
+            run.error = f"Workflow {run.workflow_name!r} is not registered."
+            await self.store.save_run(run)
             return run
+        wf_ctx = WorkflowContext(run, adapter, self.store)
+        try:
+            res = await fn(wf_ctx)
+            run.status = "completed"
+            run.result = res
+            run.wait_kind = None
+            run.wait_key = None
+            await self.store.save_run(run)
+        except _SuspendWorkflow:
+            pass
+        except asyncio.CancelledError:
+            run.status = "cancelled"
+            run.wait_kind = None
+            run.wait_key = None
+            await self.store.save_run(run)
+            raise
+        except Exception as exc:
+            run.status = "failed"
+            run.error = str(exc)
+            await self.store.save_run(run)
+        return run

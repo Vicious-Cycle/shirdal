@@ -41,7 +41,7 @@ _FLAG_RE = re.compile(r"^([a-zA-Z0-9_]+)\.(\d+)\?(.+)$")
 _PRIMITIVES = {"int", "long", "double", "string", "bytes", "int128", "int256"}
 
 
-class TLObject(dict):
+class TLObject(dict[str, Any]):
     """A TL object: a dict whose ``"_"`` key is the constructor name."""
 
     @property
@@ -199,7 +199,7 @@ class Schema:
         elif tl_type == "double":
             w.write_double(float(v))
         elif tl_type == "string":
-            w.write_bytes(v if isinstance(v, (bytes, bytearray)) else str(v).encode("utf-8"))
+            w.write_bytes(bytes(v) if isinstance(v, (bytes, bytearray)) else str(v).encode("utf-8"))
         elif tl_type == "bytes":
             w.write_bytes(bytes(v) if not isinstance(v, str) else v.encode("utf-8"))
         elif tl_type == "int128":
@@ -338,7 +338,7 @@ def _gunzip_rest(r: TLReader) -> bytes:
 
 
 def random_long() -> int:
-    return struct.unpack("<q", os.urandom(8))[0]
+    return int(struct.unpack("<q", os.urandom(8))[0])
 
 
 def load_schema(tl_path: str | Path | None = None, *, tl_text: str | None = None) -> Schema:

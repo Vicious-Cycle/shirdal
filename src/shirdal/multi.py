@@ -92,7 +92,13 @@ class MultiBot:
         await bot.stop()
         task = self._serve_tasks.pop(name, None)
         if task is not None:
-            await asyncio.gather(task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+            except TimeoutError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            except Exception:
+                pass
 
     async def serve_all(self) -> None:
         for name in list(self._bots.keys()):

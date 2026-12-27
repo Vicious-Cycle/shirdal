@@ -121,19 +121,29 @@ class Router:
         *,
         inherited_middlewares: list[Middleware] | None = None,
         plugin_name: str | None = None,
+        _visited: set[int] | None = None,
     ) -> None:
-        combined_mw = [*(inherited_middlewares or []), *self._middlewares]
-        for entry in self._entries:
-            wrapped = _wrap_handler(entry.handler, combined_mw)
-            dispatcher.register(
-                entry.filter_obj,
-                wrapped,
-                event_type=entry.event_type,
-                plugin_name=plugin_name,
-            )
-        for child in self._children:
-            child.attach_to(
-                dispatcher,
-                inherited_middlewares=combined_mw,
-                plugin_name=plugin_name,
-            )
+        visited = _visited if _visited is not None else set()
+        rid = id(self)
+        if rid in visited:
+            return
+        visited.add(rid)
+        try:
+            combined_mw = [*(inherited_middlewares or []), *self._middlewares]
+            for entry in self._entries:
+                wrapped = _wrap_handler(entry.handler, combined_mw)
+                dispatcher.register(
+                    entry.filter_obj,
+                    wrapped,
+                    event_type=entry.event_type,
+                    plugin_name=plugin_name,
+                )
+            for child in self._children:
+                child.attach_to(
+                    dispatcher,
+                    inherited_middlewares=combined_mw,
+                    plugin_name=plugin_name,
+                    _visited=visited,
+                )
+        finally:
+            visited.discard(rid)

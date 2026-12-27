@@ -64,7 +64,7 @@ class Phase4ScaleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(loaded)
             assert loaded is not None
             self.assertEqual(loaded.dc_id, 4)
-            self.assertEqual(loaded.layer, 234)
+            self.assertEqual(loaded.layer, 237)
             assert loaded.auth_key is not None
             self.assertEqual(loaded.auth_key.key, key)
 

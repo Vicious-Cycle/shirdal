@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict
 from typing import Any
@@ -33,12 +35,30 @@ class RedisPeerCache:
         prefix: str = "shirdal:mtproto:",
         client: Any = None,
         ttl: int | None = None,
+        l1_maxsize: int = 4096,
     ) -> None:
         self.prefix = prefix
         self.ttl = ttl
+        self.l1_maxsize = max(1, int(l1_maxsize))
         self._redis = _build_redis_client(url, client)
-        self._l1_peers: dict[tuple[str, int], PeerRecord] = {}
-        self._l1_usernames: dict[str, tuple[str, int]] = {}
+        self._l1_peers: OrderedDict[tuple[str, int], tuple[PeerRecord, float | None]] = OrderedDict()
+        self._l1_usernames: OrderedDict[str, tuple[tuple[str, int], float | None]] = OrderedDict()
+
+    def _expires_at(self) -> float | None:
+        return (time.monotonic() + self.ttl) if self.ttl is not None and self.ttl > 0 else None
+
+    def _l1_put_peer(self, key: tuple[str, int], rec: PeerRecord) -> None:
+        exp = self._expires_at()
+        self._l1_peers[key] = (rec, exp)
+        self._l1_peers.move_to_end(key)
+        while len(self._l1_peers) > self.l1_maxsize:
+            self._l1_peers.popitem(last=False)
+        if rec.username:
+            uname = rec.username.lower()
+            self._l1_usernames[uname] = (key, exp)
+            self._l1_usernames.move_to_end(uname)
+            while len(self._l1_usernames) > self.l1_maxsize:
+                self._l1_usernames.popitem(last=False)
 
     def _peer_key(self, peer_type: str, peer_id: int) -> str:
         return f"{self.prefix}peer:{peer_type.lower()}:{int(peer_id)}"
@@ -56,9 +76,7 @@ class RedisPeerCache:
         norm = peer_type.lower()
         clean_u = username.lstrip("@") if username else None
         rec = PeerRecord(norm, int(peer_id), int(access_hash), clean_u)
-        self._l1_peers[(norm, rec.peer_id)] = rec
-        if clean_u:
-            self._l1_usernames[clean_u.lower()] = (norm, rec.peer_id)
+        self._l1_put_peer((norm, rec.peer_id), rec)
 
         payload = json.dumps(
             {
@@ -79,28 +97,40 @@ class RedisPeerCache:
 
     async def get(self, peer_type: str, peer_id: int) -> PeerRecord | None:
         key = (peer_type.lower(), int(peer_id))
-        if key in self._l1_peers:
-            return self._l1_peers[key]
+        cached = self._l1_peers.get(key)
+        if cached is not None:
+            rec, exp = cached
+            if exp is None or time.monotonic() < exp:
+                self._l1_peers.move_to_end(key)
+                return rec
+            self._l1_peers.pop(key, None)
         raw = await self._redis.get(self._peer_key(*key))
         if not raw:
             return None
         d = json.loads(raw)
         rec = PeerRecord(d["peer_type"], int(d["peer_id"]), int(d["access_hash"]), d.get("username"))
-        self._l1_peers[key] = rec
-        if rec.username:
-            self._l1_usernames[rec.username.lower()] = key
+        self._l1_put_peer(key, rec)
         return rec
 
     async def get_by_username(self, username: str) -> PeerRecord | None:
         uname = username.lstrip("@").lower()
-        if uname in self._l1_usernames:
-            return await self.get(*self._l1_usernames[uname])
+        cached = self._l1_usernames.get(uname)
+        if cached is not None:
+            target, exp = cached
+            if exp is None or time.monotonic() < exp:
+                self._l1_usernames.move_to_end(uname)
+                return await self.get(*target)
+            self._l1_usernames.pop(uname, None)
         raw = await self._redis.get(self._uname_key(uname))
         if not raw:
             return None
         ptype, pid = json.loads(raw)
-        self._l1_usernames[uname] = (ptype, int(pid))
-        return await self.get(ptype, int(pid))
+        target = (ptype, int(pid))
+        self._l1_usernames[uname] = (target, self._expires_at())
+        self._l1_usernames.move_to_end(uname)
+        while len(self._l1_usernames) > self.l1_maxsize:
+            self._l1_usernames.popitem(last=False)
+        return await self.get(*target)
 
 
 class RedisUpdateStateStore:
@@ -154,9 +184,17 @@ class RedisUpdateStateStore:
         return bool(ok)
 
     async def release_gateway_lease(self) -> None:
-        cur = await self._redis.get(self._lock_key())
+        key = self._lock_key()
+        lua = (
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            "return redis.call('del', KEYS[1]) else return 0 end"
+        )
+        if hasattr(self._redis, "eval"):
+            await self._redis.eval(lua, 1, key, self.instance_id)
+            return
+        cur = await self._redis.get(key)
         if cur == self.instance_id:
-            await self._redis.delete(self._lock_key())
+            await self._redis.delete(key)
 
 
 def serialize_update_event(event: UpdateEvent) -> str:
@@ -326,7 +364,7 @@ class UpdateStreamWorker:
                 continue
             for _stream, messages in entries:
                 for msg_id, fields in messages:
-                    raw = fields["payload"] if isinstance(fields, dict) else fields[b"payload"].decode("utf-8")
+                    raw = fields["payload"] if "payload" in fields else fields[b"payload"].decode("utf-8")
                     event = deserialize_update_event(raw)
                     await handler(event)
                     await self._redis.xack(self.stream_key, self.group, msg_id)

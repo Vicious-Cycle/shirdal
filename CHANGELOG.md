@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.1] - 2026-12-27
+
+### Fixed
+- **MTProto Layer 237 & Hardening:** Upgraded MTProto `api.tl` and `tl_stubs.pyi` to **Layer 237**, enforced 16 MiB frame limits across all transports (including `TCPIntermediatePaddedTransport` and `Obfuscated2Transport`), capped `BAD_MSG_NOTIFICATION` codes 32–35 resend loops, drained `_send_queue` on `disconnect()`, kept `ping_delay_disconnect` off the RPC rate limiter, added SHA-256 verification for CDN file chunks (`upload.fileCdnRedirect`), closed SQLite connections via `contextlib.closing`, routed `seq` through `apply_seq()`, and guarded unknown DC IDs.
+- **Bot API, Adapters, Studio & Plugins:** Fixed `PluginManager.unload_plugin()` `sys.modules` leak, escaped headers/CRLF in `_encode_multipart`, added non-ASCII-safe `hmac.compare_digest` in `ShirdalStudio`, guaranteed shutdown sentinel delivery on full queues across adapters, added `pyrogram` fallbacks in `HydrogramAdapter`, and scrubbed bot tokens from error messages.
+- **Engine & Storage:** Switched per-key locks in `WorkflowEngine`, `MySQLStorage`, `YasinQLStorage`, `RedisStorage`, and `EncryptedStorage` to `WeakValueDictionary` (eliminating pop races and leaks), locked `EncryptedStorage.clear()`, extracted shared `_BoundedDict` and `normalize_fsm_key()` across storage backends, replaced `asyncio.iscoroutine()` with `inspect.isawaitable()`, and deduplicated `AdaptiveRateLimiter`.
+- **Exports & AI Docs:** Exported `YasinQLStorage` from top-level `shirdal`, fixed `_format_sig` quoting and `_render_class` inheritance in `scripts/gen_ai_docs.py`, and regenerated `docs/llms-full.txt`, `docs/api-reference.md`, and `docs/shirdal-llms.zip`.
+
 ## [1.2.0] - 2026-12-07
 
 ### Fixed

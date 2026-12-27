@@ -55,16 +55,48 @@ class MockAdapter:
         if self._queued_flood_waits:
             raise FloodWaitError(self._queued_flood_waits.pop(0))
 
+    @staticmethod
+    def _coerce_chat_id(chat_id: int | str) -> int:
+        if isinstance(chat_id, int):
+            return chat_id
+        try:
+            return int(str(chat_id).strip())
+        except ValueError:
+            return 0
+
     @property
     def is_connected(self) -> bool:
         return self._connected
 
     async def connect(self) -> None:
+        pending: list[UpdateEvent] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None:
+                pending.append(item)
+        for item in pending:
+            try:
+                self._queue.put_nowait(item)
+            except asyncio.QueueFull:
+                break
         self._connected = True
 
     async def disconnect(self) -> None:
         self._connected = False
-        await self._queue.put(None)
+        try:
+            self._queue.put_nowait(None)
+        except asyncio.QueueFull:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
 
     async def push_incoming(
         self,
@@ -116,7 +148,7 @@ class MockAdapter:
         raw_data = {"reply_markup": reply_markup, **kwargs} if (reply_markup is not None or kwargs) else None
         msg = MessageEvent(
             id=self._next_msg_id,
-            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            chat=ChatRef(id=self._coerce_chat_id(chat_id)),
             sender=UserRef(id=0, is_self=True),
             text=text,
             reply_to_id=reply_to,
@@ -140,7 +172,7 @@ class MockAdapter:
         raw_data = {"reply_markup": reply_markup, **kwargs} if (reply_markup is not None or kwargs) else None
         msg = MessageEvent(
             id=message_id,
-            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            chat=ChatRef(id=self._coerce_chat_id(chat_id)),
             sender=UserRef(id=0, is_self=True),
             text=text,
             is_outgoing=True,
@@ -179,7 +211,7 @@ class MockAdapter:
         self.sent_media.append((chat_id, media, caption))
         msg = MessageEvent(
             id=self._next_msg_id,
-            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            chat=ChatRef(id=self._coerce_chat_id(chat_id)),
             sender=UserRef(id=0, is_self=True),
             text=caption or "",
             media=MediaRef(media_type="document"),
@@ -206,7 +238,7 @@ class MockAdapter:
             self._next_msg_id += 1
             msg = MessageEvent(
                 id=self._next_msg_id,
-                chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+                chat=ChatRef(id=self._coerce_chat_id(chat_id)),
                 sender=UserRef(id=0, is_self=True),
                 text=(caption or "") if idx == 0 else "",
                 media=MediaRef(media_type="document"),
@@ -304,7 +336,7 @@ class MockAdapter:
         self.get_chat_calls += 1
         if chat_id in self.chats:
             return self.chats[chat_id]
-        cid = int(chat_id) if isinstance(chat_id, int) else 0
+        cid = self._coerce_chat_id(chat_id)
         return ChatRef(id=cid, type="supergroup", title=f"Chat {chat_id}")
 
     async def send_poll(
@@ -319,7 +351,7 @@ class MockAdapter:
         self.sent_polls.append({"chat_id": chat_id, "question": question, "options": list(options), **kwargs})
         msg = MessageEvent(
             id=self._next_msg_id,
-            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            chat=ChatRef(id=self._coerce_chat_id(chat_id)),
             sender=UserRef(id=0, is_self=True),
             text=question,
             is_outgoing=True,
@@ -340,7 +372,7 @@ class MockAdapter:
         self.sent_ephemeral.append({"chat_id": chat_id, "text": text, "ttl": ttl, **kwargs})
         msg = MessageEvent(
             id=self._next_msg_id,
-            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            chat=ChatRef(id=self._coerce_chat_id(chat_id)),
             sender=UserRef(id=0, is_self=True),
             text=text,
             is_outgoing=True,
@@ -374,7 +406,7 @@ class MockAdapter:
         self.sent_rich.append({"chat_id": chat_id, "rich": rich_msg, **kwargs})
         msg = MessageEvent(
             id=self._next_msg_id,
-            chat=ChatRef(id=int(chat_id) if isinstance(chat_id, int) else 0),
+            chat=ChatRef(id=self._coerce_chat_id(chat_id)),
             sender=UserRef(id=0, is_self=True),
             text=text_val,
             is_outgoing=True,

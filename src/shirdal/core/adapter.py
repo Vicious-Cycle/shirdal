@@ -21,7 +21,7 @@ class FloodWaitError(AdapterError):
 
     def __init__(self, seconds: float, message: str | None = None) -> None:
         self.seconds = float(seconds)
-        super().__init__(message or f"FloodWait: retry after {self.seconds}s")
+        super().__init__(message or f"FloodWait: retry after {self.seconds}s", error_code=429)
 
     @property
     def retry_after(self) -> float:

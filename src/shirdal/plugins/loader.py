@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import inspect
+import logging
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from shirdal.client import SelfBot
+
+_LOG = logging.getLogger("shirdal.plugins")
 
 
 @dataclass(slots=True)
@@ -58,23 +61,36 @@ class PluginManager:
 
     async def load_plugin(self, path: Path) -> str:
         name = path.stem
-        # Validate syntax before unloading any currently healthy version of this plugin
-        compile(path.read_text(encoding="utf-8"), str(path), "exec")
-        if name in self._plugins:
-            await self.unload_plugin(name)
+        source = path.read_text(encoding="utf-8")
+        # Validate syntax before touching any currently healthy version of this plugin
+        code = compile(source, str(path), "exec")
 
-        mod_name = f"shirdal_plugin_{name}"
+        mod_name = f"shirdal_plugin_{id(self.bot):x}_{name}"
         spec = importlib.util.spec_from_file_location(mod_name, path)
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load plugin spec from {path}")
 
         module = importlib.util.module_from_spec(spec)
+        module.__file__ = str(path)
+        prev_module = sys.modules.get(mod_name)
         sys.modules[mod_name] = module
+
+        try:
+            exec(code, module.__dict__)
+        except Exception:
+            if prev_module is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev_module
+            raise
+
+        if name in self._plugins:
+            await self.unload_plugin(name)
+            sys.modules[mod_name] = module
 
         prev_scope = self.bot._active_plugin_scope
         self.bot._active_plugin_scope = name
         try:
-            spec.loader.exec_module(module)
             setup_fn = getattr(module, "setup", None)
             if callable(setup_fn):
                 await self._call_hook(setup_fn)
@@ -100,13 +116,14 @@ class PluginManager:
         if entry is None:
             return False
 
-        teardown_fn = getattr(entry.module, "teardown", None)
-        if callable(teardown_fn):
-            await self._call_hook(teardown_fn)
-
-        self.bot.dispatcher.unregister_plugin(name)
-        self.bot.scheduler.unregister_plugin(name)
-        sys.modules.pop(f"shirdal_plugin_{name}", None)
+        try:
+            teardown_fn = getattr(entry.module, "teardown", None)
+            if callable(teardown_fn):
+                await self._call_hook(teardown_fn)
+        finally:
+            self.bot.dispatcher.unregister_plugin(name)
+            self.bot.scheduler.unregister_plugin(name)
+            sys.modules.pop(entry.module.__name__, None)
         return True
 
     async def load_all(self) -> PluginLoadResult:
@@ -118,8 +135,12 @@ class PluginManager:
 
         for existing_name in list(self._plugins.keys()):
             if existing_name not in current_files:
-                await self.unload_plugin(existing_name)
-                result.unloaded.append(existing_name)
+                try:
+                    await self.unload_plugin(existing_name)
+                    result.unloaded.append(existing_name)
+                except Exception as exc:
+                    _LOG.exception("Error unloading plugin '%s'", existing_name)
+                    result.errors[existing_name] = exc
 
         for name, path in current_files.items():
             try:
@@ -148,4 +169,7 @@ class PluginManager:
             await asyncio.sleep(interval)
             if not self.bot._running:
                 break
-            await self.scan_changes()
+            try:
+                await self.scan_changes()
+            except Exception:
+                _LOG.exception("Error scanning plugin changes")

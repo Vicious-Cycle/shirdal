@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import struct
 from dataclasses import dataclass
@@ -196,19 +197,21 @@ class HandshakeSession:
         _server_time = ir.read_int()
 
         exact_inner = answer_body[: ir.pos]
-        if hashlib.sha1(exact_inner).digest() != digest:
+        if not hmac.compare_digest(hashlib.sha1(exact_inner).digest(), digest):
             raise MTProtoCryptoError("server_DH_inner_data SHA-1 verification failed")
 
         dh_prime = int.from_bytes(dh_prime_bytes, "big")
         _validate_dh_params(dh_prime, g)
         g_a = int.from_bytes(g_a_bytes, "big")
-        if not (1 < g_a < dh_prime - 1):
+        dh_min = 1 << (2048 - 64)
+        dh_max = dh_prime - dh_min
+        if not (dh_min <= g_a <= dh_max):
             raise MTProtoCryptoError("Invalid g_a from server")
 
         b_raw = b_bytes if b_bytes is not None else os.urandom(256)
         b = int.from_bytes(b_raw, "big")
         g_b = pow(g, b, dh_prime)
-        if not (1 < g_b < dh_prime - 1):
+        if not (dh_min <= g_b <= dh_max):
             raise MTProtoCryptoError("Invalid g_b")
 
         auth_key_int = pow(g_a, b, dh_prime)
@@ -249,7 +252,7 @@ class HandshakeSession:
 
         auth_key = AuthKey(self._auth_key_bytes)
         expected_hash1 = hashlib.sha1(self.new_nonce + b"\x01" + auth_key.aux_hash).digest()[4:20]
-        if new_nonce_hash1 != expected_hash1:
+        if not hmac.compare_digest(new_nonce_hash1, expected_hash1):
             raise MTProtoCryptoError("dh_gen_ok new_nonce_hash1 verification failed")
 
         salt_bytes = bytes(a ^ b for a, b in zip(self.new_nonce[:8], self.server_nonce[:8]))

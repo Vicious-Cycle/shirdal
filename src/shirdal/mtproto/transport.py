@@ -200,7 +200,8 @@ async def _http_connect_handshake(
     await writer.drain()
 
     status_line = await reader.readline()
-    if b" 200 " not in status_line:
+    parts = status_line.split(None, 2)
+    if len(parts) < 2 or parts[1] != b"200":
         raise MTProtoTransportError(
             f"HTTP CONNECT proxy failed: {status_line.decode('latin-1', errors='replace').strip()}"
         )
@@ -257,25 +258,30 @@ class _BaseTCPTransport:
                 _open_tcp(self.host, self.port),
                 timeout=self.timeout,
             )
-        sock = self._writer.get_extra_info("socket")
-        if sock is not None:
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
+        if self._writer is not None:
+            sock = self._writer.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
         self._header_sent = False
 
     async def close(self) -> None:
-        if self._writer is None:
+        writer = self._writer
+        if writer is None:
+            self._reader = None
+            self._header_sent = False
             return
-        self._writer.close()
         try:
-            await self._writer.wait_closed()
-        except OSError:
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+        except (OSError, TimeoutError):
             pass
-        self._reader = None
-        self._writer = None
-        self._header_sent = False
+        finally:
+            self._reader = None
+            self._writer = None
+            self._header_sent = False
 
     async def _write_raw(self, data: bytes) -> None:
         if not self.is_connected or self._writer is None:
@@ -335,7 +341,10 @@ class TCPAbridgedTransport(_BaseTCPTransport):
         else:
             raise MTProtoTransportError(f"Invalid abridged frame prefix: 0x{first:02x}")
 
-        data = await self._read_exact(words * 4, "frame payload")
+        frame_len = words * 4
+        if frame_len > 16 * 1024 * 1024:
+            raise MTProtoTransportError(f"Abridged frame too large: {frame_len} bytes")
+        data = await self._read_exact(frame_len, "frame payload")
         self._check_transport_error(data)
         return data
 
@@ -362,6 +371,8 @@ class TCPIntermediateTransport(_BaseTCPTransport):
     async def recv(self) -> bytes:
         hdr = await self._read_exact(4, "intermediate frame length")
         length = struct.unpack("<I", hdr)[0]
+        if length > 16 * 1024 * 1024:
+            raise MTProtoTransportError(f"Intermediate frame too large: {length} bytes")
         data = await self._read_exact(length, "intermediate frame payload")
         self._check_transport_error(data)
         return data
@@ -391,6 +402,8 @@ class TCPIntermediatePaddedTransport(_BaseTCPTransport):
     async def recv(self) -> bytes:
         hdr = await self._read_exact(4, "padded intermediate frame length")
         length = struct.unpack("<I", hdr)[0]
+        if length > 16 * 1024 * 1024:
+            raise MTProtoTransportError(f"Padded intermediate frame too large: {length} bytes")
         raw = await self._read_exact(length, "padded intermediate frame payload")
         trim = len(raw) % 4
         data = raw[:-trim] if trim else raw
@@ -492,7 +505,11 @@ class Obfuscated2Transport(_BaseTCPTransport):
         was_connected = self.is_connected
         await super().connect()
         if not was_connected:
-            await self._init_obfuscation()
+            try:
+                await self._init_obfuscation()
+            except BaseException:
+                await self.close()
+                raise
 
     async def _init_obfuscation(self) -> None:
         init_pkt, self._encryptor, self._decryptor = _build_obfuscated2_init(
@@ -548,10 +565,15 @@ class Obfuscated2Transport(_BaseTCPTransport):
                 words = int.from_bytes(ext, "little")
             else:
                 raise MTProtoTransportError(f"Invalid obfuscated abridged prefix: 0x{first:02x}")
-            data = await self._read_obfuscated(words * 4, "obfuscated payload")
+            frame_len = words * 4
+            if frame_len > 16 * 1024 * 1024:
+                raise MTProtoTransportError(f"Obfuscated abridged frame too large: {frame_len} bytes")
+            data = await self._read_obfuscated(frame_len, "obfuscated payload")
         else:
             hdr = await self._read_obfuscated(4, "obfuscated frame length")
             length = struct.unpack("<I", hdr)[0]
+            if length > 16 * 1024 * 1024:
+                raise MTProtoTransportError(f"Obfuscated frame too large: {length} bytes")
             raw = await self._read_obfuscated(length, "obfuscated payload")
             if self.inner == "padded":
                 trim = len(raw) % 4
@@ -636,8 +658,12 @@ class FakeTLSTransport(Obfuscated2Transport):
         was_connected = self.is_connected
         await _BaseTCPTransport.connect(self)
         if not was_connected:
-            await self._faketls_handshake()
-            await self._init_obfuscation()
+            try:
+                await self._faketls_handshake()
+                await self._init_obfuscation()
+            except BaseException:
+                await self.close()
+                raise
 
     async def close(self) -> None:
         self._tls_rx_buf.clear()
@@ -652,26 +678,29 @@ class FakeTLSTransport(Obfuscated2Transport):
         server_hello_rec = await self._read_tls_record()
         if server_hello_rec[0] != 0x16:
             raise MTProtoTransportError(f"Expected TLS ServerHello record (0x16), got 0x{server_hello_rec[0]:02x}")
-        if len(server_hello_rec) >= 43:
-            srv_random = server_hello_rec[11:43]
-            zeroed_srv = server_hello_rec[:11] + (b"\x00" * 32) + server_hello_rec[43:]
-            expected_single = hmac.new(self._secret, client_random + zeroed_srv, hashlib.sha256).digest()
-            if not hmac.compare_digest(srv_random, expected_single):
-                # Real MTProxy / mtg servers compute HMAC over the entire server flight
-                # (ServerHello + ChangeCipherSpec + fake encrypted handshake AppData 0x17).
-                flight = bytearray(zeroed_srv)
-                matched = False
-                for _ in range(4):
-                    rec = await asyncio.wait_for(self._read_tls_record(), timeout=self.timeout)
-                    flight.extend(rec)
-                    expected_flight = hmac.new(self._secret, client_random + bytes(flight), hashlib.sha256).digest()
-                    if hmac.compare_digest(srv_random, expected_flight):
-                        matched = True
-                        break
-                    if rec[0] == 0x17:
-                        continue
-                if not matched:
-                    raise MTProtoTransportError("FakeTLS ServerHello HMAC verification failed.")
+        if len(server_hello_rec) < 43:
+            raise MTProtoTransportError(
+                f"FakeTLS ServerHello record too short ({len(server_hello_rec)} bytes, expected >= 43)."
+            )
+        srv_random = server_hello_rec[11:43]
+        zeroed_srv = server_hello_rec[:11] + (b"\x00" * 32) + server_hello_rec[43:]
+        expected_single = hmac.new(self._secret, client_random + zeroed_srv, hashlib.sha256).digest()
+        if not hmac.compare_digest(srv_random, expected_single):
+            # Real MTProxy / mtg servers compute HMAC over the entire server flight
+            # (ServerHello + ChangeCipherSpec + fake encrypted handshake AppData 0x17).
+            flight = bytearray(zeroed_srv)
+            matched = False
+            for _ in range(4):
+                rec = await asyncio.wait_for(self._read_tls_record(), timeout=self.timeout)
+                flight.extend(rec)
+                expected_flight = hmac.new(self._secret, client_random + bytes(flight), hashlib.sha256).digest()
+                if hmac.compare_digest(srv_random, expected_flight):
+                    matched = True
+                    break
+                if rec[0] == 0x17:
+                    continue
+            if not matched:
+                raise MTProtoTransportError("FakeTLS ServerHello HMAC verification failed.")
 
     async def _read_tls_record(self) -> bytes:
         hdr = await _BaseTCPTransport._read_exact(self, 5, "TLS record header")

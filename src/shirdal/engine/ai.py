@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import itertools
 import json
 import re
 import time
@@ -18,6 +19,7 @@ from shirdal.engine.context import Context
 
 _TELEGRAM_MAX_LEN = 4096
 _FLOOD_RE = re.compile(r"(?:FLOOD_WAIT_|retry after\s+)(\d+)", re.IGNORECASE)
+_DRAFT_COUNTER = itertools.count(1)
 
 
 def _split_chunk(text: str, limit: int = _TELEGRAM_MAX_LEN) -> tuple[str, str]:
@@ -70,7 +72,7 @@ class AdaptiveStreamRenderer:
         msg_id: int | None = None
         draft_active = False
         draft_fn = getattr(ctx.adapter, "send_message_draft", None) if self.use_draft else None
-        draft_id = int(time.monotonic() * 1000) & 0x7FFFFFFF or 1
+        draft_id = next(_DRAFT_COUNTER)
 
         async def _flush(final: bool = False, _retries: int = 0) -> None:
             nonlocal buffer, last_sent_text, last_flush, interval, msg_id, draft_active
@@ -115,9 +117,12 @@ class AdaptiveStreamRenderer:
                 if m := _FLOOD_RE.search(err):
                     wait_s = int(m.group(1))
                     interval = min(self.max_interval, max(interval * 2.0, float(wait_s)))
-                    if final and _retries < 3:
-                        await asyncio.sleep(min(wait_s, self.max_interval))
-                        await _flush(final=True, _retries=_retries + 1)
+                    if final:
+                        if _retries < 3:
+                            await asyncio.sleep(min(wait_s, self.max_interval))
+                            await _flush(final=True, _retries=_retries + 1)
+                            return
+                        raise
                     return
                 if final:
                     raise
@@ -193,6 +198,7 @@ class ToolDef:
     parameters_schema: dict[str, Any]
     inject_ctx: bool = False
     permission: Callable[[Context], Awaitable[bool] | bool] | None = None
+    ctx_param_name: str | None = None
 
     def to_openai(self) -> dict[str, Any]:
         return {
@@ -257,11 +263,13 @@ class ToolRegistry:
         properties: dict[str, Any] = {}
         required: list[str] = []
         inject_ctx = False
+        ctx_param_name: str | None = None
 
         for pname, param in sig.parameters.items():
             ann = hints.get(pname, param.annotation)
             if pname in ("ctx", "context") or ann is Context:
                 inject_ctx = True
+                ctx_param_name = pname
                 continue
             properties[pname] = _type_to_json_schema(ann)
             if param.default is inspect.Parameter.empty:
@@ -279,6 +287,7 @@ class ToolRegistry:
             parameters_schema=schema,
             inject_ctx=inject_ctx,
             permission=permission,
+            ctx_param_name=ctx_param_name,
         )
         self._tools[t_name] = td
         return td
@@ -307,7 +316,7 @@ class ToolRegistry:
             if ctx is None:
                 return {"ok": False, "error": "Permission check requires Context."}
             allowed = td.permission(ctx)
-            if asyncio.iscoroutine(allowed):
+            if inspect.isawaitable(allowed):
                 allowed = await allowed
             if not allowed:
                 return {"ok": False, "error": f"Permission denied for tool: {name}"}
@@ -316,15 +325,17 @@ class ToolRegistry:
             args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
         except json.JSONDecodeError as exc:
             return {"ok": False, "error": f"Invalid JSON arguments: {exc}"}
+        if not isinstance(args, dict):
+            return {"ok": False, "error": "Tool arguments must be a JSON object"}
 
         if td.inject_ctx:
             if ctx is None:
                 return {"ok": False, "error": f"Tool {name} requires Context."}
-            args["ctx"] = ctx
+            args[td.ctx_param_name or "ctx"] = ctx
 
         try:
             res = td.fn(**args)
-            if asyncio.iscoroutine(res):
+            if inspect.isawaitable(res):
                 res = await res
             return {"ok": True, "result": res}
         except Exception as exc:
@@ -445,4 +456,9 @@ class AgentRunner:
             self.memory.append(ctx.chat_id, "assistant", final_text)
             return final_text
 
+        self.memory.append(
+            ctx.chat_id,
+            "assistant",
+            f"[Agent stopped after exceeding max_steps={self.max_steps} without final response.]",
+        )
         raise RuntimeError(f"AgentRunner exceeded max_steps={self.max_steps} without final response.")

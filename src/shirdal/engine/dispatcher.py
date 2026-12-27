@@ -91,6 +91,8 @@ class Dispatcher:
             chat_lock = None
         if sem is not None:
             sem.release()
+        lock_tok = _active_chat_lock.set(None)
+        sem_tok = _active_semaphore.set(None)
         try:
             yield
         finally:
@@ -109,6 +111,8 @@ class Dispatcher:
                         break
                     except asyncio.CancelledError as exc:
                         cancelled = exc
+            _active_chat_lock.reset(lock_tok)
+            _active_semaphore.reset(sem_tok)
             if cancelled is not None:
                 raise cancelled
 
@@ -207,6 +211,14 @@ class Dispatcher:
     def _build_chain(self, handler: ContextHandler) -> NextHandler:
         return self._wrap_middlewares(wrap_di_handler(handler))
 
+    async def _handle_error(self, ctx: Context, exc: Exception, where: str) -> None:
+        logger.exception("Unhandled exception in %s for message %s", where, ctx.id)
+        for err_handler in list(self._error_handlers):
+            try:
+                await err_handler(ctx, exc)
+            except Exception:
+                logger.exception("Error inside on_error handler")
+
     async def _run_safe(self, chain: NextHandler, ctx: Context) -> None:
         chat_lock = self._get_chat_lock(ctx.chat_id)
         try:
@@ -237,12 +249,7 @@ class Dispatcher:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("Unhandled exception in handler for message %s", ctx.id)
-            for err_handler in list(self._error_handlers):
-                try:
-                    await err_handler(ctx, exc)
-                except Exception:
-                    logger.exception("Error inside on_error handler")
+            await self._handle_error(ctx, exc, "handler")
 
     async def _try_resolve_waiter(
         self, update: UpdateEvent, adapter: TransportAdapter
@@ -271,7 +278,8 @@ class Dispatcher:
         async def _resolve_leaf(c: Context) -> None:
             nonlocal middleware_passed, resolved
             middleware_passed = True
-            for idx, (flt, fut) in enumerate(list(entries)):
+            for entry in list(entries):
+                flt, fut = entry
                 if fut.done():
                     continue
                 if flt is not None and not await flt.check(c):
@@ -280,7 +288,12 @@ class Dispatcher:
                     c.arg_str = ""
                     c.match = None
                     continue
-                entries.pop(idx)
+                if fut.done():
+                    continue
+                try:
+                    entries.remove(entry)
+                except ValueError:
+                    continue
                 if not entries:
                     self._waiters.pop(key, None)
                 fut.set_result(c)
@@ -288,7 +301,13 @@ class Dispatcher:
                 return
 
         chain = self._wrap_middlewares(_resolve_leaf)
-        await chain(ctx)
+        try:
+            await chain(ctx)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._handle_error(ctx, exc, "waiter")
+            return True
         if not middleware_passed:
             # Blocked by middleware (e.g., antiflood or blacklist): consume update so it doesn't hit routes.
             return True
@@ -325,8 +344,16 @@ class Dispatcher:
                 ctx.arg_str = ""
                 ctx.match = None
 
-            if route.filter_obj is not None and not await route.filter_obj.check(ctx):
-                continue
+            if route.filter_obj is not None:
+                try:
+                    matched = await route.filter_obj.check(ctx)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._handle_error(ctx, exc, "filter")
+                    continue
+                if not matched:
+                    continue
 
             chain = route.chain if route.chain is not None else self._build_chain(route.handler)
             dispatched_ctx = ctx

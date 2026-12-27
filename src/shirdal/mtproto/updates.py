@@ -55,6 +55,8 @@ class PeerCache:
         )
         self._conn.commit()
         secure_file(self._db_path)
+        for suffix in ("-wal", "-shm"):
+            secure_file(f"{self._db_path}{suffix}")
 
     def _load_all(self) -> None:
         assert self._conn is not None

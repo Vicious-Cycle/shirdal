@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import time
@@ -230,7 +231,9 @@ class LiveViewManager:
             if v._closed or (self.ttl_seconds > 0 and now - v.created_at > self.ttl_seconds)
         ]
         for vid in expired:
-            self._views.pop(vid, None)
+            v = self._views.pop(vid, None)
+            if v is not None:
+                v.close()
         while len(self._views) >= self.max_views:
             _, oldest = self._views.popitem(last=False)
             oldest._closed = True
@@ -287,9 +290,18 @@ class LiveViewManager:
             if fn is None:
                 await ctx.answer()
                 return
-            res = fn(ctx)
-            if asyncio.iscoroutine(res):
-                await res
-            if not view._closed:
-                await view.rerender(ctx)
-            await ctx.answer()
+            answered = False
+            try:
+                res = fn(ctx)
+                if inspect.isawaitable(res):
+                    await res
+                if not view._closed:
+                    await view.rerender(ctx)
+                await ctx.answer()
+                answered = True
+            finally:
+                if not answered:
+                    try:
+                        await ctx.answer()
+                    except Exception:
+                        pass

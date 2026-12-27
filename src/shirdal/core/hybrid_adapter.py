@@ -48,7 +48,11 @@ class HybridAdapter:
 
     async def connect(self) -> None:
         await self.primary.connect()
-        await self.mtproto.connect()
+        try:
+            await self.mtproto.connect()
+        except Exception:
+            await self.primary.disconnect()
+            raise
 
     async def disconnect(self) -> None:
         try:

@@ -139,7 +139,7 @@ class Priority(IntEnum):
     LOW = 3
 
 
-_FLOOD_RE = re.compile(r"FLOOD_WAIT_(\d+)")
+_FLOOD_RE = re.compile(r"(?:FLOOD_WAIT|SLOWMODE_WAIT|FLOOD_PREMIUM_WAIT)_(\d+)")
 
 @dataclass(slots=True)
 class MTProtoMetrics:
@@ -313,6 +313,13 @@ class MTProtoSender:
                 rtask.cancel()
                 await asyncio.gather(rtask, return_exceptions=True)
         self._reconnect_tasks.clear()
+        while True:
+            try:
+                _prio, _seq, queued_req = self._send_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not queued_req.future.done():
+                queued_req.future.set_exception(ConnectionError("Disconnected before RPC completed."))
         for req in self._pending.values():
             if not req.future.done():
                 req.future.set_exception(ConnectionError("Disconnected before RPC completed."))
@@ -354,6 +361,8 @@ class MTProtoSender:
                 raise
             except Exception as exc:  # noqa: BLE001
                 _LOG.warning("MTProto priority send failed: %s", exc)
+                if not req.future.done():
+                    req.future.set_exception(exc)
             finally:
                 self._send_queue.task_done()
 
@@ -373,6 +382,10 @@ class MTProtoSender:
         await self._send_queue.put((int(priority), next(self._queue_seq), req))
         try:
             return await asyncio.wait_for(asyncio.shield(req.future), timeout=timeout)
+        except (TimeoutError, asyncio.CancelledError):
+            if not req.future.done():
+                req.future.cancel()
+            raise
         finally:
             self._pending.pop(req.msg_id, None)
 
@@ -485,9 +498,17 @@ class MTProtoSender:
         await self._send_request(req)
 
     async def _resend_all(self) -> None:
-        for req in list(self._pending.values()):
-            if not req.future.done():
-                await self._send_request(req)
+        for req_id, req in list(self._pending.items()):
+            if req.future.done():
+                continue
+            req.resends += 1
+            self.metrics.resends += 1
+            if req.resends > 5:
+                self._pending.pop(req_id, None)
+                if not req.future.done():
+                    req.future.set_exception(ConnectionError("Too many MTProto resends."))
+                continue
+            await self._send_request(req)
 
     async def _send_service(self, body: bytes) -> None:
         _, pkt = self.wire.pack_encrypted(body, content_related=False)
@@ -511,8 +532,7 @@ class MTProtoSender:
             fut: asyncio.Future[bytes] = loop.create_future()
             req = _Request(payload=w.to_bytes(), future=fut, content_related=True, wrapped=True)
             try:
-                self._ensure_send_loop()
-                await self._send_queue.put((int(Priority.HIGH), next(self._queue_seq), req))
+                await self._send_request(req)
                 await asyncio.wait_for(asyncio.shield(fut), timeout=self.pong_timeout)
             except asyncio.CancelledError:
                 if req.msg_id:
@@ -541,8 +561,11 @@ class MTProtoSender:
                     await self._open()
                     self.metrics.reconnects += 1
                     _LOG.info("MTProto reconnected to DC %s.", self.state.dc_id)
-                    if self._recv_task is None or self._recv_task.done():
-                        self._recv_task = asyncio.create_task(self._recv_loop())
+                    old_recv = self._recv_task
+                    if old_recv is not None and not old_recv.done() and old_recv is not asyncio.current_task():
+                        old_recv.cancel()
+                        await asyncio.gather(old_recv, return_exceptions=True)
+                    self._recv_task = asyncio.create_task(self._recv_loop())
                     await self._resend_all()
                     if self.on_new_session is not None:
                         self.on_new_session()
@@ -597,10 +620,17 @@ class MTProtoSender:
 
         if cid == MSG_CONTAINER_ID:
             for item_id, item_seq, item_body in self.wire.unpack_container(body):
+                if getattr(self.wire, "anti_replay", False) and hasattr(self.wire, "record_seen_msg_id"):
+                    if not self.wire.record_seen_msg_id(item_id):
+                        _LOG.warning("Replay detected in msg_container: duplicate server msg_id %s", item_id)
+                        continue
                 await self._dispatch(item_id, item_seq, item_body, acks)
             return
 
         if cid == RPC_RESULT_ID:
+            if len(body) < 12:
+                _LOG.warning("Dropping truncated rpc_result (%d bytes).", len(body))
+                return
             req_id = struct.unpack_from("<q", body, 4)[0]
             req = self._pending.pop(req_id, None)
             try:
@@ -612,9 +642,10 @@ class MTProtoSender:
                 if req is not None and not req.future.done():
                     req.future.set_exception(exc)
                 return
-            self.rate_limiter.record_success()
-            if req is not None and not req.future.done():
-                req.future.set_result(res)
+            if req is not None:
+                self.rate_limiter.record_success()
+                if not req.future.done():
+                    req.future.set_result(res)
             return
 
         if cid == BAD_SERVER_SALT_ID:
@@ -629,6 +660,14 @@ class MTProtoSender:
                 self.state._last_msg_id = 0
                 await self._resend(bad_id)
             elif code in (32, 33, 34, 35):
+                req = self._pending.get(bad_id)
+                if req is not None and req.resends >= 3:
+                    self._pending.pop(bad_id, None)
+                    if not req.future.done():
+                        req.future.set_exception(
+                            MTProtoRPCError(400, f"BAD_MSG_NOTIFICATION_{code}")
+                        )
+                    return
                 self.state.reset_runtime_counters()
                 self._inited = False
                 await self._resend_all()
@@ -648,6 +687,13 @@ class MTProtoSender:
             _req_msg_id = r.read_long()
             now_ts = r.read_int()
             count = r.read_int()
+            if count < 0 or count > 1024 or count * 16 > r.remaining():
+                _LOG.warning(
+                    "Dropping malformed future_salts (count=%d, remaining=%d).",
+                    count,
+                    r.remaining(),
+                )
+                return
             salts: list[tuple[int, int, int]] = []
             for _ in range(count):
                 valid_since = r.read_int()

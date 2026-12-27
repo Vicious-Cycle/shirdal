@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 import re
 import time
 from collections.abc import Sequence
@@ -15,6 +16,7 @@ from shirdal.engine.fsm import FSMContext, FSMStorage, FSMStrategy, MemoryStorag
 from shirdal.engine.media import ProgressCallback, ProgressTracker
 
 
+logger = logging.getLogger("shirdal.context")
 _DRAFT_COUNTER = itertools.count(1)
 
 
@@ -260,13 +262,13 @@ class Context:
         """Send an optional prompt and await the next matching reply from this user in this chat."""
         if self._dispatcher is None:
             raise RuntimeError("ctx.ask() requires a Dispatcher-managed Context")
-        if prompt is not None:
-            await self.reply(prompt, parse_mode=parse_mode, **reply_kwargs)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Context] = loop.create_future()
         user_id = self.sender_id or 0
         self._dispatcher.register_waiter(self.chat_id, user_id, fut, filters)
         try:
+            if prompt is not None:
+                await self.reply(prompt, parse_mode=parse_mode, **reply_kwargs)
             async with self._dispatcher.suspend_execution_locks():
                 return await asyncio.wait_for(fut, timeout=timeout)
         finally:
@@ -325,8 +327,15 @@ class Context:
 
     def _schedule_delete(self, message_id: int, delay: float, revoke: bool = True) -> None:
         async def _worker() -> None:
-            await asyncio.sleep(delay)
-            await self.adapter.delete_messages(self.chat_id, [message_id], revoke=revoke)
+            try:
+                await asyncio.sleep(delay)
+                await self.adapter.delete_messages(self.chat_id, [message_id], revoke=revoke)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Auto-delete failed for message %s in chat %s", message_id, self.chat_id
+                )
 
         self._spawn(_worker())
 
@@ -970,7 +979,12 @@ class Context:
         if fn is None:
             raise AttributeError("Current adapter does not support answer_guest_query.")
         raw = self.message.raw if isinstance(self.message.raw, dict) else {}
-        gqid = str(raw.get("guest_query_id") or (raw.get("guest_message") or {}).get("guest_query_id") or "")
+        gm = raw.get("guest_message")
+        gqid = str(
+            raw.get("guest_query_id")
+            or (gm.get("guest_query_id") if isinstance(gm, dict) else "")
+            or ""
+        )
         if not gqid:
             raise ValueError("No guest_query_id found on this message.")
         sent = await fn(gqid, text=text, rich_message=rich_message, **kwargs)

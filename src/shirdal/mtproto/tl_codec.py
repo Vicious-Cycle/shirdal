@@ -223,16 +223,25 @@ def pack_gzip(payload: bytes) -> bytes:
     return writer.to_bytes()
 
 
+_MAX_GZIP_BYTES = 16 * 1024 * 1024
+
+
 def unpack_gzip(reader: TLReader, *, expect_header: bool = True) -> bytes:
-    """Unpack gzip_packed#3072cfa1 payload into raw bytes."""
+    """Unpack gzip_packed#3072cfa1 payload into raw bytes with a decompression size cap."""
     if expect_header:
         cid = reader.read_uint()
         if cid != GZIP_PACKED_ID:
             raise TLDecodeError(f"Expected gzip_packed (0x{GZIP_PACKED_ID:08x}), got 0x{cid:08x}")
     compressed = reader.read_bytes()
     try:
-        return gzip.decompress(compressed)
-    except OSError as exc:
+        import zlib
+
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        data = decomp.decompress(compressed, _MAX_GZIP_BYTES + 1)
+        if len(data) > _MAX_GZIP_BYTES or not decomp.eof:
+            raise TLDecodeError(f"gzip_packed payload exceeds maximum size ({_MAX_GZIP_BYTES} bytes)")
+        return data
+    except (OSError, zlib.error) as exc:
         raise TLDecodeError(f"Invalid gzip_packed payload: {exc}") from exc
 
 

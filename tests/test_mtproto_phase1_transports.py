@@ -48,9 +48,9 @@ from shirdal.mtproto.sender import MTProtoSender
 
 
 class Phase1TransportTests(unittest.IsolatedAsyncioTestCase):
-    def test_session_default_layer_is_234(self) -> None:
+    def test_session_default_layer_is_237(self) -> None:
         state = MTProtoSessionState()
-        self.assertEqual(state.layer, 234)
+        self.assertEqual(state.layer, 237)
 
     def test_parse_mtproxy_secret_variants(self) -> None:
         raw_hex = "0123456789abcdef0123456789abcdef"

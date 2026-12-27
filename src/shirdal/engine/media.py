@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -96,7 +97,7 @@ class ProgressTracker:
             eta_seconds=eta,
         )
         res = self.callback(prog)
-        if asyncio.iscoroutine(res):
+        if inspect.isawaitable(res):
             await res
 
 

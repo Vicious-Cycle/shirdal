@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import sqlite3
 import time
@@ -11,20 +12,7 @@ from typing import Any
 from shirdal._fs import secure_file
 from shirdal.core.runtime import RuntimeProfile
 from shirdal.engine.fsm import FSMKey
-from shirdal.storage.base import CachedChat
-
-
-class _BoundedDict(OrderedDict[Any, Any]):
-    def __init__(self, max_size: int = 10_000) -> None:
-        super().__init__()
-        self._max_size = max(1, int(max_size))
-
-    def __setitem__(self, key: Any, value: Any) -> None:
-        if key in self:
-            self.move_to_end(key)
-        super().__setitem__(key, value)
-        while len(self) > self._max_size:
-            self.popitem(last=False)
+from shirdal.storage.base import CachedChat, _BoundedDict, normalize_fsm_key
 
 
 class SQLiteStorage:
@@ -43,10 +31,16 @@ class SQLiteStorage:
         self._cache_kb = int(cache_kb) if cache_kb is not None else profile.sqlite_cache_kb
         self._mmap_bytes = int(mmap_bytes) if mmap_bytes is not None else profile.sqlite_mmap_bytes
         self._lock = asyncio.Lock()
+        self._closed = False
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._apply_pragmas()
-        self._init_schema()
-        secure_file(self.db_path)
+        try:
+            secure_file(self.db_path)
+            self._apply_pragmas()
+            self._init_schema()
+        except Exception:
+            self._conn.close()
+            self._closed = True
+            raise
 
         self._max_cache_size = 10_000
         self._fsm_cache: OrderedDict[FSMKey, tuple[str | None, dict[str, Any]]] = _BoundedDict(self._max_cache_size)
@@ -89,26 +83,27 @@ class SQLiteStorage:
             )
 
     def _load_fsm_row(self, key: FSMKey) -> tuple[str | None, dict[str, Any]]:
-        cached = self._fsm_cache.get(key)
+        nkey = normalize_fsm_key(key)
+        cached = self._fsm_cache.get(nkey)
         if cached is not None:
-            return cached[0], dict(cached[1])
+            return cached[0], copy.deepcopy(cached[1])
 
-        topic_id = key[2] if len(key) > 2 else 0
         cur = self._conn.execute(
             "SELECT state, data FROM fsm_states WHERE chat_id = ? AND user_id = ? AND topic_id = ?",
-            (key[0], key[1], topic_id),
+            nkey,
         )
         row = cur.fetchone()
         if row is None:
             return None, {}
         state_val = row[0]
         data_val = json.loads(row[1]) if row[1] else {}
-        self._fsm_cache[key] = (state_val, dict(data_val))
+        self._fsm_cache[nkey] = (state_val, copy.deepcopy(data_val))
         return state_val, data_val
 
     def _upsert_fsm_row(
         self, key: FSMKey, state_val: str | None, data_val: dict[str, Any]
     ) -> None:
+        nkey = normalize_fsm_key(key)
         payload = json.dumps(data_val, ensure_ascii=False)
         with self._conn:
             self._conn.execute(
@@ -120,15 +115,16 @@ class SQLiteStorage:
                     data = excluded.data,
                     updated_at = excluded.updated_at
                 """,
-                (key[0], key[1], key[2] if len(key) > 2 else 0, state_val, payload, time.time()),
+                (nkey[0], nkey[1], nkey[2], state_val, payload, time.time()),
             )
-        self._fsm_cache[key] = (state_val, dict(data_val))
+        self._fsm_cache[nkey] = (state_val, copy.deepcopy(data_val))
 
     async def _aload(self, key: FSMKey) -> tuple[str | None, dict[str, Any]]:
-        cached = self._fsm_cache.get(key)
+        nkey = normalize_fsm_key(key)
+        cached = self._fsm_cache.get(nkey)
         if cached is not None:  # L1 hit: no thread hop needed
-            return cached[0], dict(cached[1])
-        return await asyncio.to_thread(self._load_fsm_row, key)
+            return cached[0], copy.deepcopy(cached[1])
+        return await asyncio.to_thread(self._load_fsm_row, nkey)
 
     async def get_state(self, key: FSMKey) -> str | None:
         async with self._lock:
@@ -150,19 +146,21 @@ class SQLiteStorage:
             state_val, data_val = await self._aload(key)
             data_val.update(kwargs)
             await asyncio.to_thread(self._upsert_fsm_row, key, state_val, data_val)
-            return dict(data_val)
+            return copy.deepcopy(data_val)
 
     def _delete_fsm_row(self, key: FSMKey) -> None:
+        nkey = normalize_fsm_key(key)
         with self._conn:
             self._conn.execute(
                 "DELETE FROM fsm_states WHERE chat_id = ? AND user_id = ? AND topic_id = ?",
-                (key[0], key[1], key[2] if len(key) > 2 else 0),
+                nkey,
             )
 
     async def clear(self, key: FSMKey) -> None:
+        nkey = normalize_fsm_key(key)
         async with self._lock:
-            await asyncio.to_thread(self._delete_fsm_row, key)
-            self._fsm_cache.pop(key, None)
+            await asyncio.to_thread(self._delete_fsm_row, nkey)
+            self._fsm_cache.pop(nkey, None)
 
     def _upsert_chat_row(self, params: tuple[Any, ...]) -> None:
         with self._conn:
@@ -232,7 +230,7 @@ class SQLiteStorage:
                 self._upsert_chat_row,
                 (chat_id, chat_type, title, username, extra_json, expires_at),
             )
-            self._chat_cache[chat_id] = record
+            self._chat_cache[chat_id] = copy.deepcopy(record)
         return record
 
     async def get_chat(self, chat_id: int) -> CachedChat | None:
@@ -241,12 +239,12 @@ class SQLiteStorage:
             cached = self._chat_cache.get(chat_id)
             if cached is not None:
                 if cached.expires_at is None or cached.expires_at > now:
-                    return cached
+                    return copy.deepcopy(cached)
                 self._chat_cache.pop(chat_id, None)
 
             record = await asyncio.to_thread(self._select_chat_row, chat_id, now)
             if record is not None:
-                self._chat_cache[chat_id] = record
+                self._chat_cache[chat_id] = copy.deepcopy(record)
             return record
 
     async def invalidate_chat(self, chat_id: int) -> None:
@@ -254,5 +252,25 @@ class SQLiteStorage:
             self._chat_cache.pop(chat_id, None)
             await asyncio.to_thread(self._delete_chat_row, chat_id)
 
+    async def aclose(self) -> None:
+        async with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._fsm_cache.clear()
+            self._chat_cache.clear()
+            await asyncio.to_thread(self._conn.close)
+
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._fsm_cache.clear()
+        self._chat_cache.clear()
         self._conn.close()
+
+    async def __aenter__(self) -> SQLiteStorage:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()

@@ -323,6 +323,8 @@ def factorize_pq(pq: int) -> tuple[int, int]:
     """Factorize a 64-bit semiprime pq into (p, q) with p <= q using Pollard's rho."""
     if pq <= 1:
         raise MTProtoCryptoError(f"Invalid pq: {pq}")
+    if pq >= (1 << 64):
+        raise MTProtoCryptoError(f"pq exceeds 64-bit range: {pq}")
     if pq % 2 == 0:
         return (2, pq // 2) if 2 <= pq // 2 else (pq // 2, 2)
     if _is_prime_u64(pq):
@@ -334,7 +336,7 @@ def factorize_pq(pq: int) -> tuple[int, int]:
             raise MTProtoCryptoError(str(exc)) from exc
 
     rng = random.Random(0x5348495244414C)
-    while True:
+    for _attempt in range(64):
         y = rng.randrange(1, pq)
         c = rng.randrange(1, pq)
         m = 128
@@ -343,26 +345,32 @@ def factorize_pq(pq: int) -> tuple[int, int]:
         q = 1
         x = y
         ys = y
-        while g == 1:
+        iters = 0
+        max_iters = 1_000_000
+        while g == 1 and iters < max_iters:
             x = y
             for _ in range(r):
                 y = (pow(y, 2, pq) + c) % pq
+                iters += 1
             k = 0
-            while k < r and g == 1:
+            while k < r and g == 1 and iters < max_iters:
                 ys = y
                 for _ in range(min(m, r - k)):
                     y = (pow(y, 2, pq) + c) % pq
                     q = (q * abs(x - y)) % pq
+                    iters += 1
                 g = math.gcd(q, pq)
                 k += m
             r <<= 1
         if g == pq:
-            while True:
+            while iters < max_iters:
                 ys = (pow(ys, 2, pq) + c) % pq
                 g = math.gcd(abs(x - ys), pq)
+                iters += 1
                 if g > 1:
                     break
-        if g != pq:
+        if 1 < g < pq:
             p = g
             other = pq // p
             return (p, other) if p <= other else (other, p)
+    raise MTProtoCryptoError(f"Failed to factorize pq: {pq}")

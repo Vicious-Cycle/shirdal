@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
@@ -32,20 +33,25 @@ class Translator:
     async def resolve_locale(self, ctx: Context) -> str:
         if self.locale_resolver is not None:
             res = self.locale_resolver(ctx)
-            if asyncio.iscoroutine(res):
+            if inspect.isawaitable(res):
                 res = await res
             if res:
-                return str(res).split("-")[0].lower()
+                return str(res).replace("_", "-").split("-")[0].lower()
         raw = getattr(ctx.message, "raw", None)
         if isinstance(raw, dict):
             from_u = raw.get("from") or raw.get("user") or {}
             if isinstance(from_u, dict) and from_u.get("language_code"):
-                return str(from_u["language_code"]).split("-")[0].lower()
+                return str(from_u["language_code"]).replace("_", "-").split("-")[0].lower()
         return self.default_locale
 
     def translate(self, key: str, *, locale: str | None = None, **kwargs: Any) -> str:
-        loc = (locale or self.default_locale).lower()
-        table = self.locales.get(loc) or self.locales.get(self.default_locale, {})
+        raw_loc = (locale or self.default_locale).lower()
+        base_loc = raw_loc.replace("_", "-").split("-")[0]
+        table = (
+            self.locales.get(raw_loc)
+            or self.locales.get(base_loc)
+            or self.locales.get(self.default_locale, {})
+        )
         template = table.get(key)
         if template is None:
             template = self.locales.get(self.default_locale, {}).get(key, key)
@@ -68,7 +74,7 @@ def require_role(
         @functools.wraps(fn)
         async def wrapper(ctx: Context, *args: Any, **kwargs: Any) -> Any:
             raw_roles = resolver(ctx)
-            if asyncio.iscoroutine(raw_roles):
+            if inspect.isawaitable(raw_roles):
                 raw_roles = await raw_roles
             if isinstance(raw_roles, str):
                 user_roles = {raw_roles.lower()}
@@ -99,10 +105,12 @@ def rate_limit(
     buckets: dict[int, deque[float]] = defaultdict(deque)
     limit = max(1, int(max_calls))
     window = max(0.01, float(period))
+    next_sweep_at = time.monotonic() + window
 
     def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
         @functools.wraps(fn)
         async def wrapper(ctx: Context, *args: Any, **kwargs: Any) -> Any:
+            nonlocal next_sweep_at
             key = int(ctx.chat_id if scope == "chat" else (ctx.sender_id or ctx.chat_id))
             now = time.monotonic()
             q = buckets[key]
@@ -113,11 +121,12 @@ def rate_limit(
                     await ctx.reply(limit_text)
                 return None
             q.append(now)
-            # Periodic cleanup of idle buckets
-            if len(buckets) > 4096:
+            # Amortized cleanup of idle buckets
+            if len(buckets) > 4096 and now >= next_sweep_at:
                 stale = [k for k, dq in buckets.items() if not dq or (now - dq[-1]) > window]
                 for k in stale:
                     buckets.pop(k, None)
+                next_sweep_at = now + window
             return await fn(ctx, *args, **kwargs)
 
         return wrapper

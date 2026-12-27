@@ -4,7 +4,7 @@ This repository contains **shirdal**, a transport-agnostic, context-first Python
 
 ## Authoritative AI Context
 - Read `docs/llms-full.txt` (or `docs/rules.md` + `docs/recipes.md`) before generating code using `shirdal`.
-- All 113+ public symbols are exported at top-level: `from shirdal import Shirdal, Router, Context, F, ...`.
+- All 114 public symbols are exported at top-level: `from shirdal import Shirdal, Router, Context, F, ...`.
 - Handlers take `(ctx: Context)` and reply via `await ctx.reply(...)` (never `message.answer(...)`).
 - Wrap `F` comparisons in parentheses when combining with `&` or `|`: `(F.text == "a") | (F.text == "b")`.
 - `text` is a `Filter` instance (checks non-empty text), not a callable; use `F.text == "..."` or `regex(...)`.

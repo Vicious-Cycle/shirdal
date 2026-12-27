@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from shirdal.engine.context import Context
 from shirdal.engine.fsm import ANY_STATE, State
@@ -51,7 +52,7 @@ class _NotFilter(Filter):
 
 
 class _PredicateFilter(Filter):
-    def __init__(self, fn) -> None:
+    def __init__(self, fn: Callable[[Context], Any]) -> None:
         self._fn = fn
 
     async def check(self, ctx: Context) -> bool:

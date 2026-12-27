@@ -10,11 +10,11 @@ pip install shirdal
 
 ## AI-Ready Documentation (Auto-Generated)
 
-- **<a href="llms-full.txt" download="shirdal-llms-full.txt">Download llms-full.txt</a>** ([view](llms-full.txt)) — Single-file complete AI context (rules, CI-verified recipes, and all 113 public exports).
+- **<a href="llms-full.txt" download="shirdal-llms-full.txt">Download llms-full.txt</a>** ([view](llms-full.txt)) — Single-file complete AI context (rules, CI-verified recipes, and all 114 public exports).
 - **[llms.txt](llms.txt)** — Compact LLM index.
 
 ## Sections
 
 - **[Core Rules & Differences](rules.md)** — Key differences from aiogram / Telethon and common pitfalls.
 - **[Verified Recipes](recipes.md)** — End-to-end runnable examples tested in CI with `MockAdapter`.
-- **[API Reference](api-reference.md)** — Full auto-generated signatures for all 113 exports in `shirdal.__all__`.
+- **[API Reference](api-reference.md)** — Full auto-generated signatures for all 114 exports in `shirdal.__all__`.

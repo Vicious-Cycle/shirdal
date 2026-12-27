@@ -65,4 +65,5 @@ nav:
   - Home: index.md
   - Core Rules & Differences: rules.md
   - Verified Recipes: recipes.md
+  - Native MTProto: native-mtproto.md
   - API Reference: api-reference.md
